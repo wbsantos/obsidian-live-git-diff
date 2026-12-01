@@ -143,13 +143,21 @@ export async function readRevision(ctx: GitContext, commit: CommitInfo, signal?:
 export async function evolution(ctx: GitContext, parent: CommitInfo, limit: number, signal?: AbortSignal, workcopyText?: string): Promise<{commits:CommitInfo[];hasMore:boolean}> {
   if (ctx.backend !== 'jj') return {commits:[],hasMore:false};
   const start = parent.kind==='workcopy' ? parent.currentSha! : parent.sha;
+  const mergedHead = parent.kind==='workcopy' ? parent.headCommit : undefined;
   // Imported Git commits have no associated operation. Commit timestamps exist for both origins.
-  const entries = records(await jj(ctx.workspaceRoot!, ['evolog','-G','-r',start,'-n',String(limit+1),'-T',`json({${fields('self.commit().')}}) ++ "\\n"`],signal));
+  const histories = await Promise.all([start, ...(mergedHead && mergedHead.sha!==start ? [mergedHead.sha] : [])].map(async sha =>
+    records(await jj(ctx.workspaceRoot!, ['evolog','-G','-r',sha,'-n',String(limit+1),'-T',`json({${fields('self.commit().')}}) ++ "\\n"`],signal))));
+  const entries = histories.flat().filter((item,index,all)=>all.findIndex(other=>other.sha===item.sha)===index);
   const versions:CommitInfo[] = [];
   let last: string | undefined;
   let previous:CommitInfo|undefined, trackedPath=parent.path || ctx.rel;
   for (const item of entries.slice(0,limit)) {
     let text:string;
+    if (item.sha===mergedHead?.sha) {
+      // The merged HEAD starts a separate evolution chain with its own known path.
+      trackedPath=mergedHead.path || ctx.rel;
+      previous=undefined;
+    }
     if(previous) {
       const diff=(await gitRead(ctx.root,['diff','--name-status','-z','-M',item.sha,previous.sha],signal)).split('\0');
       for(let i=0;i<diff.length;) { const status=diff[i++];if(status.startsWith('R')) { const before=diff[i++],after=diff[i++];if(after===trackedPath) trackedPath=before; } else i++; }
@@ -164,8 +172,8 @@ export async function evolution(ctx: GitContext, parent: CommitInfo, limit: numb
     }
     // The parent already represents this version unless the live buffer has newer edits.
     // Still seed `last` so unrelated saves of the same note are skipped.
-    const represented = item.sha===start && (parent.kind!=='workcopy' || workcopyText===undefined ||
-      text.replace(/\r\n?/g,'\n')===workcopyText.replace(/\r\n?/g,'\n'));
+    const represented = item.sha===mergedHead?.sha || (item.sha===start && (parent.kind!=='workcopy' || workcopyText===undefined ||
+      text.replace(/\r\n?/g,'\n')===workcopyText.replace(/\r\n?/g,'\n')));
     if (text !== last && !represented) versions.push({...item,snapshot:true,groupId:parent.sha});
     last=text;
     previous=item;

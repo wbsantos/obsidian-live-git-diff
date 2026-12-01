@@ -2,7 +2,7 @@ import { ItemView, Menu, Scope, TFile, WorkspaceLeaf, setIcon } from 'obsidian';
 import { resolveRepository, WORKCOPY } from './repository.ts';
 import type { CommitInfo, GitContext } from './git.ts';
 import { HistoryCache, HistoryController, historyStatus } from './history.ts';
-import type { HistoryState } from './history.ts';
+import type { HistoryFile, HistoryState } from './history.ts';
 import { FILE_HISTORY_ICON, REPOSITORY_HISTORY_ICON } from './icons.ts';
 
 export const HISTORY_VIEW_TYPE = 'live-git-diff-history';
@@ -11,6 +11,12 @@ export interface HistoryReviewState {
   active: { filePath: string; left: string; right: string } | null;
   error: string | null;
 }
+export interface HistoryVisit {
+  state: HistoryState;
+  historicalContext: GitContext | null;
+  query: string;
+  scroll: number;
+}
 export interface HistoryViewHost {
   historyCache: HistoryCache;
   settings: { logLimit: number };
@@ -18,7 +24,7 @@ export interface HistoryViewHost {
   historyReviewState(): HistoryReviewState;
   historyActiveFile(): TFile | null;
   historyWorkcopyText?(filePath: string): Promise<string | undefined>;
-  historyViewClosed?(): void;
+  historyViewClosed?(view: GitHistoryView, visit: HistoryVisit): void;
   openChangeDetails?(context: GitContext, sha: string): Promise<void>;
   openRepository?(): Promise<void>;
   openRepositoryHistory?(context: GitContext): Promise<void>;
@@ -52,9 +58,10 @@ export class GitHistoryView extends ItemView {
   private renderedFile: string | null = null;
   private rows = new Map<string, HTMLElement>();
   private historicalContext: GitContext | null = null;
+  private restoredVisit: HistoryVisit | null;
   private backEl: HTMLButtonElement | null = null;
   private forwardEl: HTMLButtonElement | null = null;
-  constructor(leaf: WorkspaceLeaf, host: HistoryViewHost) {
+  constructor(leaf: WorkspaceLeaf, host: HistoryViewHost, visit: HistoryVisit | null = null) {
     super(leaf); this.host = host;
     this.controller = new HistoryController(host.historyCache, (file, signal) => {
       if (file.historicalHead && this.historicalContext) return Promise.resolve(this.historicalContext);
@@ -62,6 +69,13 @@ export class GitHistoryView extends ItemView {
       if (!(current instanceof TFile)) return Promise.reject(new Error('The note is no longer available.'));
       return resolveRepository(this.app, current, signal);
     }, () => host.settings.logLimit, state => this.renderState(state), filePath => host.historyWorkcopyText?.(filePath) ?? Promise.resolve(undefined));
+    this.restoredVisit = visit;
+    if (visit) {
+      const expanded: NonNullable<HistoryState['expanded']> = {};
+      for (const [sha, group] of Object.entries(visit.state.expanded || {})) expanded[sha] = { ...group, loading: false };
+      this.controller.state = { ...visit.state, loading: false, expanded };
+      this.historicalContext = visit.historicalContext;
+    }
     this.scope = new Scope(this.app.scope);
     this.scope.register(['Mod'], 'Enter', event => {
       if (!this.contentEl.contains(this.contentEl.ownerDocument.activeElement) || event.isComposing) return;
@@ -117,12 +131,29 @@ export class GitHistoryView extends ItemView {
     this.activeReviewEl = actions.createDiv({ cls: 'lgd-history-active', attr: { role: 'status', 'aria-live': 'polite' } });
     this.footerEl = root.createDiv({ cls: 'lgd-history-footer', attr: { role: 'status', 'aria-live': 'polite' } });
     this.renderState(this.controller.state);
+    if (this.restoredVisit?.state.file) {
+      this.queryEl.value = this.restoredVisit.query;
+      this.renderState(this.controller.state);
+      this.listEl.scrollTop = this.restoredVisit.scroll;
+    }
   }
-  async onClose(): Promise<void> { this.closed = true; this.resizeObserver?.disconnect(); this.controller.dispose(); this.host.historyViewClosed?.(); }
-  async setFile(file: TFile | null): Promise<void> { this.historicalContext = null; await this.controller.setFile(file ? { path: file.path, name: file.name } : null); }
+  async onClose(): Promise<void> {
+    this.host.historyViewClosed?.(this, { state: this.controller.state, historicalContext: this.historicalContext,
+      query: this.queryEl?.value || '', scroll: this.listEl?.scrollTop || 0 });
+    this.closed = true; this.resizeObserver?.disconnect(); this.controller.dispose();
+  }
+  private async showFile(file: HistoryFile | null): Promise<void> {
+    const previous = this.controller.state.file;
+    const refresh = this.restoredVisit && file && !this.controller.state.unavailable &&
+      file.path === previous?.path && file.historicalHead === previous.historicalHead;
+    this.restoredVisit = null;
+    if (refresh) await this.controller.refresh();
+    else await this.controller.setFile(file);
+  }
+  async setFile(file: TFile | null): Promise<void> { this.historicalContext = null; await this.showFile(file ? { path: file.path, name: file.name } : null); }
   async setHistoricalFile(filePath: string, context: GitContext, head: string): Promise<void> {
     this.historicalContext = context;
-    await this.controller.setFile({ path: filePath, name: filePath.split('/').pop()!, historicalHead: head });
+    await this.showFile({ path: filePath, name: filePath.split('/').pop()!, historicalHead: head });
   }
   updateNavigation(): void {
     const state = this.host.navigationState?.();
@@ -325,7 +356,7 @@ export class GitHistoryView extends ItemView {
     if (focusRow?.parentElement === list) focusRow.querySelector<HTMLButtonElement>(focusSha ? '.lgd-history-commit' : '.lgd-history-compare')?.focus({ preventScroll: true });
     for(const [sha,group] of Object.entries(state.expanded || {})) {
       const parent=this.rows.get(sha); if(!parent || parent.parentElement!==list) continue;
-      const text=group.loading ? 'Loading snapshots…' : group.error || (!group.commits.length ? 'No earlier changes to this note.' : '');
+      const text=group.loading ? 'Loading snapshots…' : group.error || (!group.commits.length && !group.hasMore ? 'No earlier changes to this note.' : '');
       if(text) { const status=list.createDiv({cls:'lgd-history-evolution-status',text}); parent.after(status); }
       if(group.hasMore && !group.loading) { const more=list.createEl('button',{cls:'lgd-history-evolution-status',text:'Load more snapshots'});more.onclick=()=>{void this.controller.expand(sha,false,true);};const last=group.commits.at(-1);(last ? this.rows.get(last.sha) : parent)?.after(more); }
     }

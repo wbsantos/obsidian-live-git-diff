@@ -16,15 +16,18 @@ export type RepositoryRoute =
   | { kind: 'changes'; context: GitContext; paths?: string[] };
 
 export interface RepositoryViewHost {
-  settings: { logLimit: number; pendingChangesView?: 'tree' | 'list' };
+  settings: { logLimit: number; pendingChangesView?: 'tree' | 'list'; changeDetailsView?: 'tree' | 'list' };
   saveSettings?(): Promise<void>;
   loadRepositoryHistory(context: GitContext, path: string | undefined, offset: number, limit: number, signal?: AbortSignal): Promise<RepositoryPage>;
   navigateRepository(route: RepositoryRoute): Promise<void>;
   openRepositoryFile(context: GitContext, path: string, revision?: string): Promise<void>;
+  compareRepositoryFile(context: GitContext, file: RepositoryFile, revision?: string): Promise<void>;
   openRepositoryNote?(context: GitContext, path: string): Promise<void>;
   navigationBack(): void;
   navigationForward(): void;
   navigationState(): { back: boolean; forward: boolean };
+  preserveRepositoryActivity?(leaf: WorkspaceLeaf): boolean;
+  repositoryVisitUpdated?(state: RepositoryVisitState, refresh: boolean): void;
   repositoryChanged(context: GitContext): Promise<void>;
   generateDescription?(context: GitContext, paths: string[], token: string, signal: AbortSignal): Promise<string>;
   explainRepository?(context: GitContext, options: { sha?: string; paths?: string[]; token?: string }): Promise<void>;
@@ -32,7 +35,11 @@ export interface RepositoryViewHost {
   repositorySyncOutcome?(context: GitContext): RepositorySyncOutcome | undefined;
 }
 
-interface VisitState {
+interface RepositoryActivity {
+  kind: 'generate' | 'submit' | 'snapshot' | 'push' | 'pull';
+  controller?: AbortController;
+}
+export interface RepositoryVisitState {
   query: string;
   scroll: number;
   collapsed: Set<string>;
@@ -40,6 +47,8 @@ interface VisitState {
   description: string;
   initialized: boolean;
   pages: number;
+  activity?: RepositoryActivity;
+  operationError?: string;
 }
 interface FileTree { folders: Map<string, FileTree>; files: RepositoryFile[]; path: string }
 const statusName = (status: string): string => ({ A: 'Added', M: 'Modified', D: 'Deleted', R: 'Renamed', C: 'Copied', U: 'Conflict', '?': 'Added', T: 'Type changed' }[status[0]] || status);
@@ -54,8 +63,8 @@ const displayDate = (value: string): string => {
 export class GitRepositoryView extends ItemView {
   private host: RepositoryViewHost;
   private route: RepositoryRoute | null = null;
-  private visits = new Map<string, VisitState>();
-  private state: VisitState | null = null;
+  private visits: Map<string, RepositoryVisitState>;
+  private state: RepositoryVisitState | null = null;
   private job: AbortController | null = null;
   private generation = 0;
   private closed = false;
@@ -83,8 +92,8 @@ export class GitRepositoryView extends ItemView {
   private aiButton: HTMLButtonElement | null = null;
   private folderSelections = new Map<HTMLInputElement, readonly RepositoryFile[]>();
 
-  constructor(leaf: WorkspaceLeaf, host: RepositoryViewHost) {
-    super(leaf); this.host = host;
+  constructor(leaf: WorkspaceLeaf, host: RepositoryViewHost, visits = new Map<string, RepositoryVisitState>()) {
+    super(leaf); this.host = host; this.visits = visits;
     this.scope = new Scope(this.app.scope);
     this.scope.register(['Mod'], 'Enter', event => {
       if (event.isComposing || !this.contentEl.contains(this.contentEl.ownerDocument.activeElement)) return;
@@ -97,7 +106,11 @@ export class GitRepositoryView extends ItemView {
   getDisplayText(): string { return 'Repository'; }
   getIcon(): string { return REPOSITORY_HISTORY_ICON; }
   async onOpen(): Promise<void> { this.closed = false; this.contentEl.addClass('lgd-repository'); this.render(); }
-  async onClose(): Promise<void> { this.rememberScroll(); this.closed = true; this.job?.abort(); this.aiJob?.abort(); this.generation++; }
+  async onClose(): Promise<void> {
+    this.rememberScroll(); this.closed = true; this.job?.abort();
+    if (!this.host.preserveRepositoryActivity?.(this.leaf)) this.aiJob?.abort();
+    this.generation++;
+  }
   getState(): Record<string, unknown> { return this.route ? { route: this.route } : {}; }
   async setState(state: { route?: RepositoryRoute } | null, result: ViewStateResult): Promise<void> {
     await super.setState(state, result);
@@ -116,17 +129,53 @@ export class GitRepositoryView extends ItemView {
       this.visits.set(key, state);
       // Keep drafts, but bound navigation memory during long review sessions.
       if (this.visits.size > 60) {
-        const evict = [...this.visits.keys()].find(candidate => candidate !== key && !candidate.includes('\nchanges\n'));
+        const evict = [...this.visits.keys()].find(candidate => candidate !== key && !candidate.includes('\nchanges\n') && !this.visits.get(candidate)?.activity);
         if (evict) this.visits.delete(evict);
       }
     }
     this.state = state;
+    this.adoptActivity(state);
     this.changes = []; this.anchor = undefined; this.details = null; this.status = null; this.hasMore = false; this.error = '';
     this.pendingCount = 0; this.syncState = { synced: [], warning: '' };
     this.remoteHealth = null;
+    const operationError = state.operationError; delete state.operationError;
     await this.loadRoute(false, route.kind === 'changes' ? route.paths : undefined);
+    if (operationError && !this.closed && this.state === state) { this.error = operationError; this.updateFooter(); }
   }
   async refresh(): Promise<void> { if (!this.mutating) { this.rememberScroll(); await this.loadRoute(false); } }
+  private adoptActivity(state: RepositoryVisitState): void {
+    const activity = state.activity;
+    this.mutating = !!activity;
+    this.aiJob = activity?.kind === 'generate' ? activity.controller || null : null;
+    this.remoteAction = activity?.kind === 'push' || activity?.kind === 'pull' ? activity.kind : null;
+  }
+  private beginActivity(state: RepositoryVisitState, activity: RepositoryActivity): void {
+    state.activity = activity; this.adoptActivity(state);
+  }
+  private activityError(state: RepositoryVisitState, error: string): void {
+    if (!this.closed && this.state === state) this.error = error;
+    else state.operationError = error;
+  }
+  private finishActivity(state: RepositoryVisitState, activity: RepositoryActivity, refresh: boolean): void {
+    if (state.activity !== activity) return;
+    delete state.activity;
+    if (!this.closed && this.state === state) this.adoptActivity(state);
+    else this.host.repositoryVisitUpdated?.(state, refresh);
+  }
+  updateVisit(state: RepositoryVisitState, refresh: boolean): void {
+    if (this.closed || this.state !== state) return;
+    const operationError = state.operationError; delete state.operationError;
+    this.adoptActivity(state);
+    if (refresh && !this.mutating) {
+      this.rememberScroll();
+      void this.loadRoute(false).then(() => {
+        if (operationError && !this.closed && this.state === state) { this.error = operationError; this.updateFooter(); }
+      });
+    } else {
+      if (operationError) this.error = operationError;
+      this.render();
+    }
+  }
   updateNavigation(): void {
     const nav = this.host.navigationState();
     if (this.back) this.back.disabled = !nav.back || this.mutating;
@@ -215,10 +264,10 @@ export class GitRepositoryView extends ItemView {
     this.back = this.actionButton(heading, 'arrow-left', 'Back', () => this.host.navigationBack());
     this.forward = this.actionButton(heading, 'arrow-right', 'Forward', () => this.host.navigationForward());
     const route = this.route;
+    if (route && (route.kind !== 'log' || route.path)) this.actionButton(heading, REPOSITORY_HISTORY_ICON, 'Repository history', () => this.navigate({ kind: 'log', context: route.context }));
     const title = route?.kind === 'changes' ? 'VCS Pending Changes' : route?.kind === 'details' ? 'Change details' : route?.path ? route.path.split('/').pop()! : 'Repository history';
     heading.createDiv({ cls: 'lgd-repository-title', text: title, attr: { title: route?.kind === 'log' && route.path ? route.path : title } });
     if (route) {
-      if (route.kind !== 'log' || route.path) this.actionButton(heading, REPOSITORY_HISTORY_ICON, 'Repository history', () => this.navigate({ kind: 'log', context: route.context }));
       if (route.kind !== 'changes') this.actionButton(heading, 'git-commit-horizontal', 'VCS Pending Changes', () => this.navigate({ kind: 'changes', context: route.context }));
       if (route.kind === 'changes' && route.context.backend === 'jj') this.actionButton(heading, 'camera', 'Snapshot working copy', () => { void this.snapshot(); });
       if (this.host.syncRepository) {
@@ -231,25 +280,12 @@ export class GitRepositoryView extends ItemView {
       heading.oncontextmenu = location.oncontextmenu = event => this.remoteMenu(event);
     }
     this.renderRemoteHealth(root);
-    if (route?.kind === 'log' || route?.kind === 'changes') {
-      const filter = route.kind === 'changes' ? root.createDiv({ cls: 'lgd-repository-filter-row' }) : root;
+    if (route) {
+      const filter = route.kind === 'log' ? root : root.createDiv({ cls: 'lgd-repository-filter-row' });
       this.query = filter.createEl('input', { cls: 'lgd-history-filter', type: 'search', placeholder: route.kind === 'log' ? 'Filter loaded changes' : 'Filter files', attr: { 'aria-label': route.kind === 'log' ? 'Filter loaded changes' : 'Filter files' } });
       this.query.value = this.state?.query || '';
       this.query.oninput = () => { if (this.state) this.state.query = this.query!.value; this.renderBody(); };
-      if (route.kind === 'changes') {
-        const layout = filter.createDiv({ cls: 'lgd-repository-layout' });
-        const label = layout.createEl('label', { text: 'View' });
-        const select = label.createEl('select', { cls: 'dropdown', attr: { 'aria-label': 'Pending files view' } });
-        select.createEl('option', { text: 'File Tree', attr: { value: 'tree' } });
-        select.createEl('option', { text: 'File List', attr: { value: 'list' } });
-        select.value = this.host.settings.pendingChangesView || 'tree';
-        select.disabled = this.loading || this.mutating;
-        select.onchange = () => {
-          this.host.settings.pendingChangesView = select.value === 'list' ? 'list' : 'tree';
-          this.renderBody(); this.updateSelection();
-          if (this.host.saveSettings) void this.run(() => this.host.saveSettings!());
-        };
-      }
+      if (route.kind !== 'log') this.renderFileLayout(filter, route.kind);
     }
     this.body = root.createDiv({ cls: 'lgd-repository-body' });
     this.body.addEventListener('keydown', event => this.moveFocus(event));
@@ -263,6 +299,22 @@ export class GitRepositoryView extends ItemView {
     this.updateFooter(); this.updateNavigation();
     this.body.scrollTop = this.state?.scroll || 0;
     this.setMutationDisabled();
+  }
+
+  private renderFileLayout(parent: HTMLElement, kind: 'changes' | 'details'): void {
+    const setting = kind === 'changes' ? 'pendingChangesView' : 'changeDetailsView';
+    const layout = parent.createDiv({ cls: 'lgd-repository-layout' });
+    const label = layout.createEl('label', { text: 'View' });
+    const select = label.createEl('select', { cls: 'dropdown', attr: { 'aria-label': kind === 'changes' ? 'Pending files view' : 'Affected files view' } });
+    select.createEl('option', { text: 'File Tree', attr: { value: 'tree' } });
+    select.createEl('option', { text: 'File List', attr: { value: 'list' } });
+    select.value = this.host.settings[setting] || 'tree';
+    select.disabled = this.loading || this.mutating;
+    select.onchange = () => {
+      this.host.settings[setting] = select.value === 'list' ? 'list' : 'tree';
+      this.renderBody(); this.updateSelection();
+      if (this.host.saveSettings) void this.run(() => this.host.saveSettings!());
+    };
   }
 
   private renderRemoteHealth(root: HTMLElement): void {
@@ -363,8 +415,9 @@ export class GitRepositoryView extends ItemView {
           parent.onclick = () => this.navigate({ kind: 'details', context: route.context, sha });
         }
       }
-      this.renderFiles(body, files, false, route);
-      if (!files.length) this.empty('No changed files.');
+      const matching = files.filter(file => [file.path, file.oldPath || ''].some(path => path.toLocaleLowerCase().includes(query)));
+      this.renderFiles(body, matching, false, route);
+      if (!matching.length) this.empty(query ? 'No files match.' : 'No changed files.');
     } else if (route?.kind === 'changes' && this.status) {
       body.removeAttribute('role'); body.removeAttribute('aria-label');
       const files = this.status.files.filter(file => [file.path, file.oldPath || ''].some(path => path.toLocaleLowerCase().includes(query)));
@@ -377,7 +430,7 @@ export class GitRepositoryView extends ItemView {
 
   private renderFiles(container: HTMLElement, files: RepositoryFile[], selecting: boolean, route: RepositoryRoute): void {
     const root: FileTree = { folders: new Map(), files: [], path: '' };
-    const flat = selecting && this.host.settings.pendingChangesView === 'list';
+    const flat = (selecting ? this.host.settings.pendingChangesView : this.host.settings.changeDetailsView) === 'list';
     for (const file of files) {
       let node = root;
       const parts = flat ? [] : file.path.split('/').slice(0, -1);
@@ -387,7 +440,9 @@ export class GitRepositoryView extends ItemView {
       }
       node.files.push(file);
     }
-    const tree = container.createDiv({ cls: flat ? 'lgd-repository-tree lgd-repository-list' : 'lgd-repository-tree', attr: { role: 'group', 'aria-label': selecting ? 'Pending files' : 'Affected files' } });
+    const cls = (flat ? 'lgd-repository-tree lgd-repository-list' : 'lgd-repository-tree') +
+      (!selecting && files.length > 300 ? ' lgd-repository-large' : '');
+    const tree = container.createDiv({ cls, attr: { role: 'group', 'aria-label': selecting ? 'Pending files' : 'Affected files' } });
     const renderNode = (parent: HTMLElement, node: FileTree): void => {
       for (const [name, child] of [...node.folders].sort(([a], [b]) => a.localeCompare(b))) {
         const group = parent.createEl('details', { cls: 'lgd-repository-folder' });
@@ -436,16 +491,22 @@ export class GitRepositoryView extends ItemView {
           checkbox.checked = !!this.state?.selected.has(file.path); checkbox.disabled = this.mutating;
           checkbox.onchange = () => { if (checkbox.checked) this.state?.selected.add(file.path); else this.state?.selected.delete(file.path); this.updateSelection(); };
         }
+        if (!flat) { const icon = row.createSpan({ cls: 'lgd-repository-file-icon' }); setIcon(icon, 'file-text'); }
         const name = row.createEl('button', { cls: 'lgd-repository-filename', attr: { type: 'button', title: file.oldPath ? `${file.oldPath} → ${file.path}` : file.path } });
         name.createSpan({ cls: 'lgd-repository-filename-text', text: file.path.split('/').pop() });
         const folderPath = file.path.includes('/') ? file.path.slice(0, file.path.lastIndexOf('/')) : '';
-        if (selecting && folderPath) name.createSpan({ cls: 'lgd-repository-file-path', text: folderPath });
+        if ((selecting || flat) && folderPath) name.createSpan({ cls: 'lgd-repository-file-path', text: folderPath });
         const revision = route.kind === 'details' ? route.sha : undefined;
         name.onclick = () => { if (!this.mutating) void this.run(() => this.host.openRepositoryFile(route.context, file.path, revision)); };
         row.createSpan({ cls: 'lgd-repository-status', text: file.status[0] === '?' ? 'A' : file.status[0], attr: { title: statusName(file.status), 'aria-label': statusName(file.status), 'data-status': file.status[0] } });
         if (file.oldPath && !selecting) row.createDiv({ cls: 'lgd-repository-old-path', text: file.oldPath });
         row.oncontextmenu = event => {
           event.preventDefault(); event.stopPropagation(); const menu = new Menu();
+          menu.addItem(item => item.setTitle('Compare with previous version').setIcon('git-compare')
+            .setDisabled(this.mutating || !file.path.toLowerCase().endsWith('.md'))
+            .onClick(() => {
+              if (!this.closed && !this.mutating && this.route === route) return this.run(() => this.host.compareRepositoryFile(route.context, file, revision));
+            }));
           menu.addItem(item => item.setTitle('VCS History').setIcon(FILE_HISTORY_ICON).onClick(() => this.run(() => this.host.openRepositoryFile(route.context, file.path, revision))));
           if (this.host.explainRepository) menu.addItem(item => item.setTitle('Explain').setIcon('sparkles').onClick(() => this.run(() => this.host.explainRepository!(route.context,
             { sha: revision, paths: [file.path], token: selecting ? this.status?.token : undefined }))));
@@ -461,7 +522,7 @@ export class GitRepositoryView extends ItemView {
     renderNode(tree, root);
   }
 
-  private renderComposer(root: HTMLElement, state: VisitState): void {
+  private renderComposer(root: HTMLElement, state: RepositoryVisitState): void {
     const composer = root.createDiv({ cls: 'lgd-repository-composer' });
     const selection = composer.createDiv({ cls: 'lgd-repository-selection' });
     const all = selection.createEl('input', { type: 'checkbox', attr: { 'aria-label': 'Select all files' } });
@@ -479,7 +540,8 @@ export class GitRepositoryView extends ItemView {
       menu.showAtMouseEvent(event);
     };
     if (this.host.generateDescription) {
-      this.aiButton = this.actionButton(selection, 'sparkles', 'Generate description', () => { if (this.aiJob) this.aiJob.abort(); else void this.generateDescription(); });
+      this.aiButton = this.actionButton(selection, this.aiJob ? 'x' : 'sparkles', this.aiJob ? 'Cancel generation' : 'Generate description',
+        () => { if (this.aiJob) this.aiJob.abort(); else void this.generateDescription(); });
     }
     const description = composer.createEl('textarea', { cls: 'lgd-repository-description', placeholder: 'Description', attr: { 'aria-label': 'Change description', rows: '3' } });
     description.value = state.description;
@@ -526,50 +588,57 @@ export class GitRepositoryView extends ItemView {
   private async generateDescription(): Promise<void> {
     const route = this.route, state = this.state, status = this.status;
     if (this.mutating || this.loading || !route || !state?.selected.size || !status || !this.host.generateDescription) return;
-    const job = this.aiJob = new AbortController();
-    this.mutating = true; this.error = '';
+    const job = new AbortController(), activity: RepositoryActivity = { kind: 'generate', controller: job };
+    this.beginActivity(state, activity); this.error = '';
     if (this.aiButton) { setIcon(this.aiButton, 'x'); this.aiButton.setAttr('title', 'Cancel generation'); this.aiButton.setAttr('aria-label', 'Cancel generation'); }
     this.setMutationDisabled();
     try {
       const description = await this.host.generateDescription(route.context, [...state.selected], status.token, job.signal);
-      if (!job.signal.aborted && !this.closed && this.route === route) state.description = description;
-    } catch (error) { if (!job.signal.aborted && this.route === route) this.error = errorMessage(error); }
+      if (!job.signal.aborted && state.activity === activity) state.description = description;
+    } catch (error) { if (!job.signal.aborted) this.activityError(state, errorMessage(error)); }
     finally {
-      if (this.aiJob === job) { this.aiJob = null; this.mutating = false; if (!this.closed) this.render(); }
+      const current = !this.closed && this.state === state;
+      this.finishActivity(state, activity, false);
+      if (current) this.render();
     }
   }
   private async submit(): Promise<void> {
     const route = this.route, state = this.state, status = this.status;
     if (this.closed || this.mutating || this.loading || route?.kind !== 'changes' || !state?.selected.size || !state.description.trim() || !status) return;
-    this.rememberScroll(); this.mutating = true; this.error = ''; this.setMutationDisabled();
+    const activity: RepositoryActivity = { kind: 'submit' };
+    this.rememberScroll(); this.beginActivity(state, activity); this.error = ''; this.setMutationDisabled();
     const paths = [...state.selected], description = state.description;
-    let saved = false;
+    let saved = false, failed = false;
     try {
       await createChange(route.context, paths, description, status.token);
       saved = true; state.description = ''; state.selected.clear();
       await this.host.repositoryChanged(route.context);
       if (!this.closed) new Notice('Change created.');
     } catch (error) {
-      if (!this.closed && this.route === route) this.error = saved ? `Change created. Refresh failed: ${errorMessage(error)}` : errorMessage(error);
+      failed = true;
+      this.activityError(state, saved ? `Change created. Refresh failed: ${errorMessage(error)}` : errorMessage(error));
     } finally {
-      this.mutating = false;
-      if (!this.closed) {
+      const current = !this.closed && this.state === state;
+      this.finishActivity(state, activity, saved && !failed);
+      if (current) {
         if (this.route === route && saved && !this.error) await this.loadRoute(false);
         else this.render();
       }
     }
   }
   private async snapshot(): Promise<void> {
-    const route = this.route;
-    if (this.closed || this.mutating || this.loading || route?.context.backend !== 'jj') return;
-    this.rememberScroll(); this.mutating = true; this.error = ''; this.setMutationDisabled();
+    const route = this.route, state = this.state;
+    if (this.closed || this.mutating || this.loading || !state || route?.context.backend !== 'jj') return;
+    const activity: RepositoryActivity = { kind: 'snapshot' }; let failed = false;
+    this.rememberScroll(); this.beginActivity(state, activity); this.error = ''; this.setMutationDisabled();
     try {
       await snapshotWorkspace(route.context); await this.host.repositoryChanged(route.context);
       if (!this.closed) new Notice('Snapshot saved.');
-    } catch (error) { if (!this.closed && this.route === route) this.error = errorMessage(error); }
+    } catch (error) { failed = true; this.activityError(state, errorMessage(error)); }
     finally {
-      this.mutating = false;
-      if (!this.closed) { if (this.route === route && !this.error) await this.loadRoute(false); else this.render(); }
+      const current = !this.closed && this.state === state;
+      this.finishActivity(state, activity, !failed);
+      if (current) { if (this.route === route && !this.error) await this.loadRoute(false); else this.render(); }
     }
   }
   private remoteMenu(event: MouseEvent): void {
@@ -581,17 +650,19 @@ export class GitRepositoryView extends ItemView {
     menu.showAtMouseEvent(event);
   }
   private async remote(action: 'push' | 'pull', revision?: string): Promise<void> {
-    const route = this.route;
-    if (this.closed || this.loading || this.mutating || !route) return;
+    const route = this.route, state = this.state;
+    if (this.closed || this.loading || this.mutating || !route || !state) return;
     if (!this.host.syncRepository) return;
-    this.rememberScroll(); this.mutating = true; this.remoteAction = action; this.error = ''; this.setMutationDisabled();
+    const activity: RepositoryActivity = { kind: action };
+    this.rememberScroll(); this.beginActivity(state, activity); this.error = ''; this.setMutationDisabled();
     try {
       await this.host.syncRepository(route.context, action, revision);
     } catch (error) {
-      if (!this.closed && this.route === route) this.error = errorMessage(error);
+      this.activityError(state, errorMessage(error));
     } finally {
-      this.mutating = false; this.remoteAction = null;
-      if (!this.closed) {
+      const current = !this.closed && this.state === state;
+      this.finishActivity(state, activity, true);
+      if (current) {
         if (this.route === route) {
           const operationError = this.error;
           await this.loadRoute(false);

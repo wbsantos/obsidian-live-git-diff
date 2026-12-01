@@ -5,8 +5,9 @@ import { absPathOf } from './git.ts';
 import { RepositoryCache } from './repositoryCache.ts';
 import { GitRepositoryView, REPOSITORY_VIEW_TYPE } from './repositoryView.ts';
 import { FILE_HISTORY_ICON, REPOSITORY_HISTORY_ICON } from './icons.ts';
-import type { RepositoryRoute } from './repositoryView.ts';
-import { resolveRepositoryDirectory } from './repositoryManager.ts';
+import type { RepositoryRoute, RepositoryVisitState } from './repositoryView.ts';
+import { getRepositoryFileComparison, resolveRepositoryDirectory } from './repositoryManager.ts';
+import type { RepositoryFile } from './repositoryManager.ts';
 import { trackedRemote, pushRepository, pullRepository } from './repositoryRemote.ts';
 import type { RepositorySyncOutcome } from './repositoryRemote.ts';
 import { NavigationTrail } from './navigation.ts';
@@ -18,7 +19,7 @@ import type { EditorView } from '@codemirror/view';
 import { GitBaseView, VIEW_TYPE } from './baseView.ts';
 import type { CommitInfo, GitContext } from './git.ts';
 import { GitHistoryView, HISTORY_VIEW_TYPE } from './historyView.ts';
-import type { HistoryReviewState } from './historyView.ts';
+import type { HistoryReviewState, HistoryVisit } from './historyView.ts';
 import { HistoryCache } from './history.ts';
 import { registerFileMenus } from './contextMenus.ts';
 import { sessionFromRows, errorSession, RevisionGate } from './session.ts';
@@ -47,6 +48,8 @@ export default class LiveGitDiffPlugin extends Plugin {
   session: Session | null = null;
   historyCache = new HistoryCache();
   repositoryCache = new RepositoryCache(() => this.scheduleCacheSave());
+  private repositoryVisits = new Map<string, RepositoryVisitState>();
+  private historyVisit: HistoryVisit | null = null;
   private navigation = new NavigationTrail<NavigationRoute>(route => JSON.stringify(route.kind === 'file'
     ? [route.kind, route.filePath, route.revision] : [route.kind, route.context.root, route.kind === 'details' ? route.sha : route.kind === 'log' ? route.path : route.paths]));
   private cacheSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -72,9 +75,12 @@ export default class LiveGitDiffPlugin extends Plugin {
   private gitJob: AbortController | null = null;
   private opening = 0;
   private openingFile: string | null = null;
-  private historyOpening = 0;
-  private historyCreation: Promise<void> | null = null;
+  private panelLeaf: WorkspaceLeaf | null = null;
+  private panelTransition: Promise<void> | null = null;
+  private panelSwitching = false;
+  private workspaceReady = false;
   private snapshotTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private snapshotPendingFiles = new Map<string, { file: TFile }>();
   private snapshotWorkspaces = new Map<string, GitContext>();
   private snapshotRibbon: HTMLElement | null = null;
   private snapshotRibbonContext: GitContext | null = null;
@@ -94,8 +100,8 @@ export default class LiveGitDiffPlugin extends Plugin {
     this.zones = new ViewZones(this); this.sync = new ScrollSync(this); this.marks = new CharMarkLayer(this);
     this.registerEditorExtension(reviewExtension(this));
     this.registerView(VIEW_TYPE, leaf => new GitBaseView(leaf, this, this.participants.get(leaf)?.side));
-    this.registerView(HISTORY_VIEW_TYPE, leaf => new GitHistoryView(leaf, this));
-    this.registerView(REPOSITORY_VIEW_TYPE, leaf => new GitRepositoryView(leaf, this));
+    this.registerView(HISTORY_VIEW_TYPE, leaf => new GitHistoryView(leaf, this, this.historyVisit));
+    this.registerView(REPOSITORY_VIEW_TYPE, leaf => new GitRepositoryView(leaf, this, this.repositoryVisits));
     this.registerView(EXPLAIN_VIEW_TYPE, leaf => new ExplainView(leaf));
     registerFileMenus(this, this);
     this.addSettingTab(new LiveGitDiffSettingTab(this.app, this));
@@ -125,19 +131,22 @@ export default class LiveGitDiffPlugin extends Plugin {
       this.quitting = true;
       for (const timer of this.snapshotTimers.values()) clearTimeout(timer);
       this.snapshotTimers.clear();
+      const pending = [...this.snapshotPendingFiles.values()].map(item => item.file);
+      this.snapshotPendingFiles.clear();
       if (this.snapshotRibbonTimer) clearTimeout(this.snapshotRibbonTimer);
       // Capture panel contexts before Obsidian unloads their views. The quit task
       // must remain valid even if plugin teardown happens before it finishes.
       for (const leaf of this.app.workspace.getLeavesOfType(HISTORY_VIEW_TYPE)) {
-        const context = (leaf.view as GitHistoryView).controller.state.entry?.context;
+        const context = leaf.view instanceof GitHistoryView ? leaf.view.controller.state.entry?.context : undefined;
         if (context) this.rememberSnapshotWorkspace(context);
       }
       for (const leaf of this.app.workspace.getLeavesOfType(REPOSITORY_VIEW_TYPE)) {
-        const context = (leaf.view as GitRepositoryView).currentRoute?.context;
+        const context = leaf.view instanceof GitRepositoryView ? leaf.view.currentRoute?.context
+          : leaf.isDeferred ? (leaf.getViewState().state as { route?: RepositoryRoute } | undefined)?.route?.context : undefined;
         if (context) this.rememberSnapshotWorkspace(context);
       }
       const active = this.app.workspace.getActiveFile();
-      tasks.add(() => this.snapshotBeforeQuit(active));
+      tasks.add(() => this.snapshotBeforeQuit(active, pending));
     }));
     this.registerMarkdownPostProcessor((element, context) => {
       if (element.closest('.lgd-view') || context.sourcePath !== this.session?.filePath) return;
@@ -150,9 +159,7 @@ export default class LiveGitDiffPlugin extends Plugin {
     this.registerEvent(this.app.workspace.on('file-open', () => { this.scheduleLayout(); this.scheduleSnapshotRibbonUpdate(); }));
     this.registerEvent(this.app.workspace.on('resize', () => this.sync.attach()));
     this.registerEvent(this.app.vault.on('modify', file => {
-      if(file instanceof TFile && (file.path===this.session?.filePath || file.path===this.historyView()?.controller.state.file?.path)) {
-        void this.scheduleSavedSnapshot(file);
-      }
+      if (file instanceof TFile) this.scheduleSavedSnapshot(file);
       if (!this.isHistoricalPair() && file instanceof TFile && file.path === this.session?.filePath) void this.externalChange(file);
     }));
     this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
@@ -174,6 +181,8 @@ export default class LiveGitDiffPlugin extends Plugin {
     }));
     this.app.workspace.onLayoutReady(() => {
       if (!this.disposed) {
+        this.workspaceReady = true;
+        if (!this.panelTransition) this.reconcileCommandPanel();
         if (!this.session) this.app.workspace.detachLeavesOfType(VIEW_TYPE);
         this.scheduleLayout();
         this.scheduleSnapshotRibbonUpdate();
@@ -182,8 +191,10 @@ export default class LiveGitDiffPlugin extends Plugin {
   }
   onunload(): void {
     for (const job of this.remoteJobs.values()) job.abort();
+    for (const state of this.repositoryVisits.values()) state.activity?.controller?.abort();
     if (this.cacheSaveTimer) { clearTimeout(this.cacheSaveTimer); this.cacheSaveTimer = null; void persistSettings(this).catch(error => log.warn('Unable to save history cache', error)); }
     for(const timer of this.snapshotTimers.values()) clearTimeout(timer);this.snapshotTimers.clear();
+    this.snapshotPendingFiles.clear();
     if (this.snapshotRibbonTimer) clearTimeout(this.snapshotRibbonTimer);
     this.snapshotRibbonRequest++;
     this.disposed = true; this.closeReview(); this.historyCache.dispose();
@@ -193,15 +204,17 @@ export default class LiveGitDiffPlugin extends Plugin {
     for (const buttons of this.actions.values()) { buttons.compare.remove(); buttons.history.remove(); buttons.repository.remove(); }
     this.actions.clear(); this.sync.dispose(); this.zones.dispose(); clearColors();
   }
-  private async scheduleSavedSnapshot(file: TFile): Promise<void> {
-    try {
-      const ctx=await resolveRepository(this.app,file);
-      this.rememberSnapshotWorkspace(ctx);
-      if(ctx.backend!=='jj' || this.disposed || this.quitting) return;
-      const key=ctx.workspaceRoot! + '\0' + ctx.rel;
-      clearTimeout(this.snapshotTimers.get(key));
-      this.snapshotTimers.set(key,setTimeout(()=>{this.snapshotTimers.delete(key);void this.snapshotSavedNote(file);},SNAPSHOT_DELAY));
-    } catch(error) { log.warn('Unable to schedule snapshot',error); }
+  private scheduleSavedSnapshot(file: TFile): void {
+    if (this.disposed || this.quitting) return;
+    const key = file.path, pending = { file };
+    this.snapshotPendingFiles.set(key, pending);
+    clearTimeout(this.snapshotTimers.get(key));
+    this.snapshotTimers.set(key, setTimeout(() => {
+      this.snapshotTimers.delete(key);
+      void this.snapshotSavedNote(file).finally(() => {
+        if (this.snapshotPendingFiles.get(key) === pending) this.snapshotPendingFiles.delete(key);
+      });
+    }, SNAPSHOT_DELAY));
   }
   private async snapshotSavedNote(file: TFile): Promise<void> {
     if(this.disposed || this.quitting) return;
@@ -210,7 +223,10 @@ export default class LiveGitDiffPlugin extends Plugin {
       this.rememberSnapshotWorkspace(ctx);
       if(ctx.backend!=='jj' || this.disposed || this.quitting) return;
       if (!await snapshotNote(ctx)) return;
-      if(!this.disposed && this.historyView()?.controller.state.entry?.context.workspaceRoot===ctx.workspaceRoot) await this.historyView()?.controller.refresh();
+      if (this.disposed || this.quitting) return;
+      await this.repositoryChanged(ctx);
+      const repository = this.repositoryView();
+      if (repository?.currentRoute?.context.root === ctx.root) await repository.refresh();
     } catch(error) {
       log.warn('Unable to snapshot saved note',error);
       if(this.historyView()?.controller.state.file?.path===file.path) this.historyView()?.controller.reportError(`Unable to snapshot saved note: ${error}`);
@@ -262,11 +278,15 @@ export default class LiveGitDiffPlugin extends Plugin {
     } catch (error) { log.warn('Unable to snapshot workspace', error); if (!this.disposed && !this.quitting) new Notice(`Unable to snapshot workspace: ${errorMessage(error)}`, 10_000); }
     finally { progress?.hide(); this.snapshotRibbonBusy = false; this.snapshotRibbon?.setAttr('aria-busy', 'false'); }
   }
-  private async snapshotBeforeQuit(active: TFile | null): Promise<void> {
+  private async snapshotBeforeQuit(active: TFile | null, pending: TFile[]): Promise<void> {
     // Always discover the vault's repository, even when no note/history is open.
     // A vault may be a subdirectory of its JJ workspace; snapshotWorkspace has no fileset.
     const candidates = [resolveRepositoryDirectory(this.app, '')];
-    if (active) candidates.push(resolveRepository(this.app, active));
+    const directories = new Set<string>();
+    for (const file of [...pending, ...(active ? [active] : [])]) {
+      const directory = file.path.slice(0, file.path.lastIndexOf('/') + 1);
+      if (!directories.has(directory)) { directories.add(directory); candidates.push(resolveRepository(this.app, file)); }
+    }
     for (const result of await Promise.allSettled(candidates)) {
       if (result.status === 'fulfilled') this.rememberSnapshotWorkspace(result.value);
       else log.debug('No snapshot workspace could be resolved at quit', result.reason);
@@ -315,6 +335,7 @@ export default class LiveGitDiffPlugin extends Plugin {
     this.layoutPending = true;
     queueMicrotask(() => {
       this.layoutPending = false; if (this.disposed) return;
+      if (this.workspaceReady && !this.panelTransition) this.reconcileCommandPanel();
       this.checkParticipants(); this.updateActions(); this.publishEditorMarks();
       this.watchReadingPane(); this.decorateNotePaneInPlace(); this.sync.attach();
       this.historyView()?.updateActiveFile();
@@ -379,12 +400,63 @@ export default class LiveGitDiffPlugin extends Plugin {
   snapshotClosed(view: GitBaseView): void {
     if (!this.creating && this.participants.has(view.leaf)) this.closeReview(view.leaf);
   }
+  historyViewClosed(view: GitHistoryView, visit: HistoryVisit): void {
+    if (!this.disposed && view.leaf === this.panelLeaf) this.historyVisit = visit;
+  }
+  preserveRepositoryActivity(leaf: WorkspaceLeaf): boolean {
+    return !this.disposed && (this.panelSwitching || !!this.panelLeaf && leaf !== this.panelLeaf);
+  }
+  repositoryVisitUpdated(state: RepositoryVisitState, refresh: boolean): void {
+    this.repositoryView()?.updateVisit(state, refresh);
+  }
+  private reconcileCommandPanel(preferred?: WorkspaceLeaf): WorkspaceLeaf | null {
+    const workspace = this.app.workspace;
+    const leaves = [...workspace.getLeavesOfType(HISTORY_VIEW_TYPE), ...workspace.getLeavesOfType(REPOSITORY_VIEW_TYPE)];
+    const keep = [preferred, this.panelLeaf, workspace.activeLeaf].find(leaf => leaf && leaves.includes(leaf))
+      || leaves.find(leaf => leaf.view instanceof GitHistoryView && leaf.view.controller.state.file ||
+        leaf.view instanceof GitRepositoryView && leaf.view.currentRoute)
+      || leaves[0] || null;
+    this.panelLeaf = keep;
+    for (const leaf of leaves) if (leaf !== keep) leaf.detach();
+    return keep;
+  }
+  private async commandPanel(type: typeof HISTORY_VIEW_TYPE | typeof REPOSITORY_VIEW_TYPE, request: number): Promise<WorkspaceLeaf | null> {
+    while (this.panelTransition) {
+      try { await this.panelTransition; } catch { /* A newer navigation can retry. */ }
+      if (this.disposed || request !== this.navigationRequest) return null;
+    }
+    if (this.disposed || request !== this.navigationRequest) return null;
+    const existing = this.reconcileCommandPanel();
+    const leaf = existing || this.app.workspace.getRightLeaf(false);
+    if (!leaf) return null;
+    this.panelLeaf = leaf;
+    if (!existing || leaf.isDeferred || leaf.view.getViewType() !== type) {
+      let transition: Promise<void> | null = null;
+      try {
+        this.panelSwitching = true;
+        transition = Promise.resolve().then(() => existing && leaf.isDeferred && leaf.getViewState().type === type
+          ? leaf.loadIfDeferred() : leaf.setViewState({ type, active: true }));
+        this.panelTransition = transition;
+        await transition;
+      } catch (error) {
+        if (!existing) leaf.detach();
+        throw error;
+      } finally {
+        this.panelSwitching = false;
+        if (this.panelTransition === transition) this.panelTransition = null;
+        if (!this.disposed) this.reconcileCommandPanel(leaf);
+      }
+    }
+    return !this.disposed && request === this.navigationRequest ? leaf : null;
+  }
   private historyView(): GitHistoryView | null {
-    const view = this.app.workspace.getLeavesOfType(HISTORY_VIEW_TYPE)[0]?.view;
+    const leaves = this.app.workspace.getLeavesOfType(HISTORY_VIEW_TYPE);
+    const view = (leaves.find(leaf => leaf === this.panelLeaf) || leaves[0])?.view;
     return view instanceof GitHistoryView ? view : null;
   }
   private repositoryView(): GitRepositoryView | null {
-    const view = this.app.workspace.getLeavesOfType(REPOSITORY_VIEW_TYPE)[0]?.view;
+    const leaves = this.app.workspace.getLeavesOfType(REPOSITORY_VIEW_TYPE);
+    const view = (leaves.find(leaf => leaf === this.panelLeaf) || leaves[0])?.view;
     return view instanceof GitRepositoryView ? view : null;
   }
   navigationState(): { back: boolean; forward: boolean } { return this.navigation.state; }
@@ -396,18 +468,12 @@ export default class LiveGitDiffPlugin extends Plugin {
     try {
       if (route.kind === 'file') {
         const file = this.app.vault.getAbstractFileByPath(route.filePath);
-        if (file instanceof TFile) await this.openHistory(file, false);
-        else if (route.context && route.revision) {
-          await this.openHistory(null, false);
-          if (request === this.navigationRequest) await this.historyView()?.setHistoricalFile(route.filePath, route.context, route.revision);
-        } else throw new Error('The file is no longer available.');
+        if (!(file instanceof TFile) && (!route.context || !route.revision)) throw new Error('The file is no longer available.');
+        await this.showHistory(file instanceof TFile ? file : null, request,
+          file instanceof TFile ? undefined : { path: route.filePath, context: route.context!, revision: route.revision! });
       } else {
-        let view = this.repositoryView();
-        if (!view) {
-          const leaf = this.app.workspace.getRightLeaf(false); if (!leaf) return;
-          await leaf.setViewState({ type: REPOSITORY_VIEW_TYPE, active: true });
-          view = leaf.view instanceof GitRepositoryView ? leaf.view : null;
-        }
+        const leaf = await this.commandPanel(REPOSITORY_VIEW_TYPE, request);
+        const view = leaf?.view instanceof GitRepositoryView ? leaf.view : null;
         if (request !== this.navigationRequest || this.disposed || !view) return;
         await this.app.workspace.revealLeaf(view.leaf);
         if (request !== this.navigationRequest || this.disposed) return;
@@ -423,22 +489,31 @@ export default class LiveGitDiffPlugin extends Plugin {
   private async contextRepository(target?: TAbstractFile | null): Promise<GitContext> {
     if (target instanceof TFile) return resolveRepository(this.app, target);
     if (target instanceof TFolder) return resolveRepositoryDirectory(this.app, target.path);
+    const active = this.app.workspace.getActiveViewOfType(MarkdownView)?.file;
+    if (active instanceof TFile) return resolveRepository(this.app, active);
+    const view = this.app.workspace.activeLeaf?.view;
+    if (view instanceof GitRepositoryView && view.currentRoute) return view.currentRoute.context;
+    if (view instanceof GitHistoryView && view.controller.state.entry) return view.controller.state.entry.context;
     const current = this.navigation.current;
     if (current && current.kind !== 'file') return current.context;
     const file = this.contextFile();
     return file ? resolveRepository(this.app, file) : resolveRepositoryDirectory(this.app, '');
   }
   async openRepository(target?: TAbstractFile): Promise<void> {
+    const request = ++this.navigationRequest;
     try {
       const context = await this.contextRepository(target);
+      if (this.disposed || request !== this.navigationRequest) return;
       await this.navigateRepository({ kind: 'log', context, path: target instanceof TFolder ? context.rel || undefined : undefined });
-    } catch (error) { new Notice(`Unable to open repository history: ${(error as Error).message}`); }
+    } catch (error) { if (request === this.navigationRequest) new Notice(`Unable to open repository history: ${(error as Error).message}`); }
   }
   async openChanges(target?: TAbstractFile): Promise<void> {
+    const request = ++this.navigationRequest;
     try {
       const context = await this.contextRepository(target);
+      if (this.disposed || request !== this.navigationRequest) return;
       await this.navigateRepository({ kind: 'changes', context, paths: target && context.rel ? [context.rel] : undefined });
-    } catch (error) { new Notice(`Unable to open pending changes: ${(error as Error).message}`); }
+    } catch (error) { if (request === this.navigationRequest) new Notice(`Unable to open pending changes: ${(error as Error).message}`); }
   }
   async openChangeDetails(context: GitContext, sha: string): Promise<void> { await this.navigateRepository({ kind: 'details', context, sha }); }
   async openRepositoryHistory(context: GitContext): Promise<void> { await this.navigateRepository({ kind: 'log', context }); }
@@ -466,6 +541,21 @@ export default class LiveGitDiffPlugin extends Plugin {
       if (!(file instanceof TFile)) throw new Error('The file is no longer available in the vault.');
       await this.app.workspace.getLeaf('tab').openFile(file);
     } catch (error) { new Notice((error as Error).message); }
+  }
+  async compareRepositoryFile(context: GitContext, target: RepositoryFile, revision?: string): Promise<void> {
+    if (this.openingFile) return;
+    const filePath = this.repositoryVaultPath(context, target.path);
+    if (!filePath.toLowerCase().endsWith('.md')) throw new Error('Comparison is available for Markdown files.');
+    const file = this.app.vault.getAbstractFileByPath(filePath);
+    const ctx = { ...context, rel: target.path, abs: absPathOf(this.app, { path: filePath } as TFile) };
+    const { base, current } = await getRepositoryFileComparison(ctx, target, revision);
+    if (this.disposed) return;
+    if (current.kind === 'workcopy' && !current.absent) {
+      if (!(file instanceof TFile)) throw new Error('The file is no longer available in the vault.');
+      await this.openReview({ file, ref: base.sha, label: base.shortSha, commit: base });
+    } else {
+      await this.openHistorical(file instanceof TFile ? file : { path: filePath, name: filePath.split('/').pop()! } as TFile, base, current, ctx);
+    }
   }
   loadRepositoryHistory(context: GitContext, folder: string | undefined, offset: number, limit: number, signal?: AbortSignal) {
     return this.repositoryCache.load(context, folder, offset, limit, signal);
@@ -579,23 +669,18 @@ export default class LiveGitDiffPlugin extends Plugin {
         right: s.endpoints[1].kind === 'commit' ? s.endpoints[1].sha.slice(0, 7) : 'Working tree' } : null };
   }
   async openHistory(file: TFile | null = this.contextFile(), record = true): Promise<void> {
-    const navigationRequest = record ? ++this.navigationRequest : this.navigationRequest;
+    const request = ++this.navigationRequest;
     if (record && file) this.navigation.push({ kind: 'file', filePath: file.path });
-    const request = ++this.historyOpening;
-    if (!this.historyCreation && !this.historyView()) {
-      const leaf = this.app.workspace.getRightLeaf(false); if (!leaf) return;
-      this.historyCreation = leaf.setViewState({ type: HISTORY_VIEW_TYPE, active: true });
-    }
-    if (this.historyCreation) {
-      const creation = this.historyCreation;
-      try { await creation; }
-      finally { if (this.historyCreation === creation) this.historyCreation = null; }
-    }
-    if (this.disposed || request !== this.historyOpening || navigationRequest !== this.navigationRequest) return;
-    const view = this.historyView();
-    if (!view) return;
-    for (const leaf of this.app.workspace.getLeavesOfType(HISTORY_VIEW_TYPE)) if (leaf !== view.leaf) leaf.detach();
-    void view.setFile(file); await this.app.workspace.revealLeaf(view.leaf); this.updateNavigation();
+    await this.showHistory(file, request);
+  }
+  private async showHistory(file: TFile | null, request: number, historical?: { path: string; context: GitContext; revision: string }): Promise<void> {
+    const leaf = await this.commandPanel(HISTORY_VIEW_TYPE, request);
+    const view = leaf?.view instanceof GitHistoryView ? leaf.view : null;
+    if (!view || request !== this.navigationRequest || this.disposed) return;
+    if (historical) void view.setHistoricalFile(historical.path, historical.context, historical.revision);
+    else void view.setFile(file);
+    await this.app.workspace.revealLeaf(view.leaf);
+    if (request === this.navigationRequest) this.updateNavigation();
   }
   async compareHistory(filePath: string, commits: readonly CommitInfo[]): Promise<void> {
     if (this.openingFile) return;
@@ -774,8 +859,9 @@ export default class LiveGitDiffPlugin extends Plugin {
       const ctx = await resolveRepository(this.app, file, signal);
       this.rememberSnapshotWorkspace(ctx);
       await snapshotNote(ctx,signal);
-      const base = keep || (opts.ref ? { sha: await resolveRevision(ctx, opts.ref, signal), label: opts.label || opts.ref } : await this.resolveBase(ctx, signal, this.liveNoteText(file.path) ?? undefined));
-      const [read, commit, breaks] = await Promise.all([readRevision(ctx, {...(opts.commit || {shortSha:base.sha.slice(0,8),subject:'',relative:'',date:'',path:ctx.rel}),sha:base.sha}, signal), revisionInfo(ctx, base.sha, signal), this.readBreaks()]);
+      const base = keep || (opts.commit?.absent ? { sha: opts.commit.sha, label: opts.label || opts.commit.shortSha }
+        : opts.ref ? { sha: await resolveRevision(ctx, opts.ref, signal), label: opts.label || opts.ref } : await this.resolveBase(ctx, signal, this.liveNoteText(file.path) ?? undefined));
+      const [read, commit, breaks] = await Promise.all([readRevision(ctx, {...(opts.commit || {shortSha:base.sha.slice(0,8),subject:'',relative:'',date:'',path:ctx.rel}),sha:base.sha}, signal), opts.commit || revisionInfo(ctx, base.sha, signal), this.readBreaks()]);
       if (opening !== this.opening) return;
       this.session = sessionFromRows(file, read.text, ctx, { ...base, commit, readAs: read.renamedFrom }, '', [], 0, breaks);
       this.session.status = 'updating';

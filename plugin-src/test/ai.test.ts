@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { aiArguments, aiPrompt, aiOutput, aiEfforts, briefExplanation, mergeAi, DEFAULT_AI, runAi } from '../src/ai.ts';
+import { aiArguments, aiPrompt, aiOutput, aiEfforts, briefExplanation, mergeAi, AI_PROMPTS, DEFAULT_AI, runAi } from '../src/ai.ts';
 import { errorMessage } from '../src/errors.ts';
 import { comparisonContext, documentContext } from '../src/aiContext.ts';
 
@@ -12,6 +12,11 @@ test('independent AI settings migrate old data and keep custom models/prompts', 
   assert.equal(settings.description.model, 'custom-model'); assert.equal(settings.description.prompt, 'custom prompt');
   assert.equal(settings.explain.provider, 'copilot'); assert.equal(settings.explain.model, '');
   settings.explain.prompt = 'changed'; assert.notEqual(DEFAULT_AI.explain.prompt, 'changed');
+});
+test('the previous default description prompt is updated without changing custom prompts', () => {
+  const legacy = AI_PROMPTS.description.replace('subject line.', 'subject line, at most 72 characters.');
+  assert.equal(mergeAi({ description: { prompt: legacy } }).description.prompt, AI_PROMPTS.description);
+  assert.equal(mergeAi({ description: { prompt: `${legacy} Custom instruction.` } }).description.prompt, `${legacy} Custom instruction.`);
 });
 test('CLI arguments constrain tools and reject model argument injection', () => {
   assert.throws(() => aiArguments({ ...DEFAULT_AI.explain, model: 'x --allow-all' }), /Invalid model/);
@@ -30,6 +35,12 @@ test('agent result parsing excludes events and enforces brief explanations', () 
   assert.throws(() => aiOutput('codex', '{"type":"turn.failed","error":{"message":"authentication required"}}'), /authentication/);
   assert.equal(briefExplanation('a\n\nb\n\nc\n\nd\n\ne\n\nf'), 'a\n\nb\n\nc\n\nd\n\ne');
   assert.equal(briefExplanation('word '.repeat(300)).split(/\s+/).length, 250);
+});
+test('agent output preserves long lines and paragraph breaks', () => {
+  const text = `${'A long sentence '.repeat(12)}continues.\n\nAnother paragraph.`;
+  assert.equal(aiOutput('copilot', text), text);
+  assert.equal(aiOutput('claude', JSON.stringify({ result: text })), text);
+  assert.equal(aiOutput('codex', JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text } })), text);
 });
 test('effort is validated per provider/model and older invalid settings fall back to the CLI default', () => {
   assert.deepEqual(aiEfforts('copilot', 'gpt-6-luna'), ['none', 'low', 'medium', 'high', 'xhigh', 'max']);

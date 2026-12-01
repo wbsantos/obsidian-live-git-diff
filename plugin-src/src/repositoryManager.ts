@@ -3,8 +3,8 @@ import type { ExecFileException } from 'child_process';
 import { createHash } from 'crypto';
 import * as path from 'path';
 import type { App, TFile } from 'obsidian';
-import type { GitContext } from './git.ts';
-import { resolveRepository, withRepositoryMutation } from './repository.ts';
+import type { CommitInfo, GitContext } from './git.ts';
+import { resolveRepository, revisionInfo, workcopy, withRepositoryMutation } from './repository.ts';
 
 export interface RepositoryChange {
   sha: string; shortSha: string; changeId?: string; subject: string; author: string;
@@ -26,20 +26,25 @@ class RepositoryCommandError extends Error {
   }
 }
 
-function command(binary: string, cwd: string, args: string[], signal?: AbortSignal, input?: string): Promise<string> {
+interface CommandOutput { stdout: string; stderr: string }
+function commandOutput(binary: string, cwd: string, args: string[], signal?: AbortSignal, input?: string): Promise<CommandOutput> {
   return new Promise((resolve, reject) => {
     const child = execFile(binary, args, { cwd, encoding: 'utf8', windowsHide: true, timeout: 60_000,
       maxBuffer: 64 * 1024 * 1024, signal, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
-    (error, out, err) => error ? reject(new RepositoryCommandError(binary, error, out, err)) : resolve(out));
+    (error, out, err) => error ? reject(new RepositoryCommandError(binary, error, out, err)) : resolve({ stdout: out, stderr: err }));
     // stdin pathspecs avoid Windows' command-line length limit and quote filenames exactly.
     child.stdin?.on('error', () => {});
     child.stdin?.end(input);
   });
 }
+const command = (binary: string, cwd: string, args: string[], signal?: AbortSignal, input?: string): Promise<string> =>
+  commandOutput(binary, cwd, args, signal, input).then(output => output.stdout);
 const git = (ctx: GitContext, args: string[], signal?: AbortSignal, input?: string): Promise<string> =>
   command('git', ctx.root, ['--literal-pathspecs', '-C', ctx.root, ...args], signal, input);
+const jjOutput = (ctx: GitContext, args: string[], signal?: AbortSignal, mutate = false): Promise<CommandOutput> =>
+  commandOutput('jj', ctx.workspaceRoot!, [...(mutate ? [] : ['--ignore-working-copy']), '--no-pager', '--color=never', '--config', 'git.abandon-unreachable-commits=false', '-R', ctx.workspaceRoot!, ...args], signal);
 const jj = (ctx: GitContext, args: string[], signal?: AbortSignal, mutate = false): Promise<string> =>
-  command('jj', ctx.workspaceRoot!, [...(mutate ? [] : ['--ignore-working-copy']), '--no-pager', '--color=never', '--config', 'git.abandon-unreachable-commits=false', '-R', ctx.workspaceRoot!, ...args], signal);
+  jjOutput(ctx, args, signal, mutate).then(output => output.stdout);
 const digest = (value: string): string => createHash('sha256').update(value).digest('hex');
 function validPath(value: string, empty = false): string {
   if ((empty && value === '') || (value && !value.includes('\0') && !value.includes('\\') && !path.posix.isAbsolute(value) &&
@@ -197,6 +202,59 @@ export async function getRepositoryStatus(ctx: GitContext, signal?: AbortSignal)
   return withRepositoryMutation(ctx, () => statusInsideQueue(ctx, signal));
 }
 
+/** Use the same first-parent baseline as the file list, including old names and absent sides. */
+export async function getRepositoryFileComparison(ctx: GitContext, file: RepositoryFile, revision?: string,
+  signal?: AbortSignal): Promise<{ base: CommitInfo; current: CommitInfo }> {
+  validPath(file.path);
+  if (file.oldPath) validPath(file.oldPath);
+  const change = revision ? (await getChangeDetails(ctx, revision, signal)).change : ctx.backend === 'jj'
+    ? (await getChangeDetails(ctx, (await getRepositoryStatus(ctx, signal)).token, signal)).change : null;
+  const baseSha = change ? change.parents?.[0] : await head(ctx, signal);
+  const base: CommitInfo = {
+    ...(baseSha ? await revisionInfo(ctx, baseSha, signal) : { sha: change?.sha || 'empty', shortSha: 'Empty', subject: 'Empty file', date: '', relative: '' }),
+    path: file.oldPath || file.path, absent: !baseSha || file.status.startsWith('A') || file.status.startsWith('?'),
+  };
+  const current: CommitInfo = revision && change
+    ? { sha: change.sha, shortSha: change.shortSha, subject: change.subject, author: change.author, date: change.date, relative: '', path: file.path }
+    : workcopy(file.path);
+  current.absent = file.status.startsWith('D');
+  return { base, current };
+}
+
+// Keep each union below Windows' command-line limit, including argument quoting.
+const JJ_FILESET_LIMIT = 24_000;
+async function prepareJjOperation(ctx: GitContext, args: string[]): Promise<string> {
+  const output = await jjOutput(ctx, ['--no-integrate-operation', ...args], undefined, true);
+  // jj 0.47 reports the unintegrated operation on stderr, using an unambiguous prefix.
+  const operation = output.stderr.match(/--no-integrate-operation was requested: ([0-9a-f]+)\s*$/)?.[1];
+  if (!operation) throw new Error('Jujutsu did not report the prepared operation. No prepared changes were applied.');
+  return operation;
+}
+async function commitJjSelection(ctx: GitContext, paths: string[], description: string, allSelected: boolean): Promise<void> {
+  // Select all needs no path arguments, regardless of how many files were moved.
+  if (allSelected) { await jj(ctx, ['commit', '-m', description], undefined, true); return; }
+  const batches: string[] = [];
+  let batch = '';
+  for (const value of paths) {
+    const fileset = `root-file:${JSON.stringify(value)}`;
+    if (fileset.length > JJ_FILESET_LIMIT) throw new Error('A selected file path exceeds the command-line limit.');
+    if (batch && batch.length + 3 + fileset.length > JJ_FILESET_LIMIT) { batches.push(batch); batch = ''; }
+    batch = batch ? `${batch} | ${fileset}` : fileset;
+  }
+  if (batch) batches.push(batch);
+  if (batches.length === 1) {
+    await jj(ctx, ['commit', '-m', description, '--', batches[0]], undefined, true);
+    return;
+  }
+  // Prepare every batch off the operation log. A failed batch leaves the visible
+  // repository untouched; integration applies the single finished change at once.
+  let operation = await prepareJjOperation(ctx, ['commit', '-m', description, '--', batches[0]]);
+  for (const fileset of batches.slice(1))
+    operation = await prepareJjOperation(ctx, ['--at-operation', operation, 'squash', '--from', '@', '--into', '@-',
+      '--keep-emptied', '--use-destination-message', '--', fileset]);
+  await jj(ctx, ['op', 'integrate', operation], undefined, true);
+}
+
 export async function createChange(ctx: GitContext, paths: string[], description: string, expectedToken: string): Promise<void> {
   if (!description.trim() || description.includes('\0')) throw new Error('Enter a change description.');
   const selected = [...new Set(paths.map(value => validPath(value)))];
@@ -214,10 +272,7 @@ export async function createChange(ctx: GitContext, paths: string[], description
     if (ctx.backend === 'jj') {
       if ((await jj(ctx, ['log', '-G', '-r', '@', '-T', 'conflict'])).trim() === 'true')
         throw new Error('Resolve conflicts before creating a change.');
-      const filesets = completePaths.map(value => `root-file:${JSON.stringify(value)}`);
-      // A single fileset union keeps selection semantics literal. No editor is launched.
-      if (filesets.join(' | ').length > 24000) throw new Error('Select fewer files for this change.');
-      await jj(ctx, ['commit', '-m', description, '--', filesets.join(' | ')], undefined, true);
+      await commitJjSelection(ctx, completePaths, description, selected.length === status.files.length);
       return;
     }
     // Refuse an in-progress merge even if all conflicts have already been resolved.

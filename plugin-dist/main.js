@@ -381,12 +381,18 @@ async function readRevision(ctx, commit, signal) {
 async function evolution(ctx, parent, limit, signal, workcopyText) {
   if (ctx.backend !== "jj") return { commits: [], hasMore: false };
   const start = parent.kind === "workcopy" ? parent.currentSha : parent.sha;
-  const entries = records(await jj(ctx.workspaceRoot, ["evolog", "-G", "-r", start, "-n", String(limit + 1), "-T", `json({${fields("self.commit().")}}) ++ "\\n"`], signal));
+  const mergedHead = parent.kind === "workcopy" ? parent.headCommit : void 0;
+  const histories = await Promise.all([start, ...mergedHead && mergedHead.sha !== start ? [mergedHead.sha] : []].map(async (sha) => records(await jj(ctx.workspaceRoot, ["evolog", "-G", "-r", sha, "-n", String(limit + 1), "-T", `json({${fields("self.commit().")}}) ++ "\\n"`], signal))));
+  const entries = histories.flat().filter((item, index, all) => all.findIndex((other) => other.sha === item.sha) === index);
   const versions = [];
   let last;
   let previous, trackedPath = parent.path || ctx.rel;
   for (const item of entries.slice(0, limit)) {
     let text;
+    if (item.sha === (mergedHead == null ? void 0 : mergedHead.sha)) {
+      trackedPath = mergedHead.path || ctx.rel;
+      previous = void 0;
+    }
     if (previous) {
       const diff = (await gitRead(ctx.root, ["diff", "--name-status", "-z", "-M", item.sha, previous.sha], signal)).split("\0");
       for (let i = 0; i < diff.length; ) {
@@ -409,7 +415,7 @@ async function evolution(ctx, parent, limit, signal, workcopyText) {
       item.path = trackedPath;
       text = "\0absent";
     }
-    const represented = item.sha === start && (parent.kind !== "workcopy" || workcopyText === void 0 || text.replace(/\r\n?/g, "\n") === workcopyText.replace(/\r\n?/g, "\n"));
+    const represented = item.sha === (mergedHead == null ? void 0 : mergedHead.sha) || item.sha === start && (parent.kind !== "workcopy" || workcopyText === void 0 || text.replace(/\r\n?/g, "\n") === workcopyText.replace(/\r\n?/g, "\n"));
     if (text !== last && !represented) versions.push({ ...item, snapshot: true, groupId: parent.sha });
     last = text;
     previous = item;
@@ -427,7 +433,7 @@ var RepositoryCommandError = class extends Error {
     this.details = details;
   }
 };
-function command(binary, cwd, args, signal, input) {
+function commandOutput(binary, cwd, args, signal, input) {
   return new Promise((resolve3, reject) => {
     var _a, _b;
     const child = (0, import_child_process3.execFile)(
@@ -442,15 +448,17 @@ function command(binary, cwd, args, signal, input) {
         signal,
         env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }
       },
-      (error2, out, err) => error2 ? reject(new RepositoryCommandError(binary, error2, out, err)) : resolve3(out)
+      (error2, out, err) => error2 ? reject(new RepositoryCommandError(binary, error2, out, err)) : resolve3({ stdout: out, stderr: err })
     );
     (_a = child.stdin) == null ? void 0 : _a.on("error", () => {
     });
     (_b = child.stdin) == null ? void 0 : _b.end(input);
   });
 }
+var command = (binary, cwd, args, signal, input) => commandOutput(binary, cwd, args, signal, input).then((output) => output.stdout);
 var git = (ctx, args, signal, input) => command("git", ctx.root, ["--literal-pathspecs", "-C", ctx.root, ...args], signal, input);
-var jj2 = (ctx, args, signal, mutate = false) => command("jj", ctx.workspaceRoot, [...mutate ? [] : ["--ignore-working-copy"], "--no-pager", "--color=never", "--config", "git.abandon-unreachable-commits=false", "-R", ctx.workspaceRoot, ...args], signal);
+var jjOutput = (ctx, args, signal, mutate = false) => commandOutput("jj", ctx.workspaceRoot, [...mutate ? [] : ["--ignore-working-copy"], "--no-pager", "--color=never", "--config", "git.abandon-unreachable-commits=false", "-R", ctx.workspaceRoot, ...args], signal);
+var jj2 = (ctx, args, signal, mutate = false) => jjOutput(ctx, args, signal, mutate).then((output) => output.stdout);
 var digest = (value) => (0, import_crypto.createHash)("sha256").update(value).digest("hex");
 function validPath(value, empty2 = false) {
   if (empty2 && value === "" || value && !value.includes("\0") && !value.includes("\\") && !path3.posix.isAbsolute(value) && !/^[a-z]:/i.test(value) && !value.split("/").some((part) => part === ".." || part === "." || part === "")) return value;
@@ -633,6 +641,67 @@ async function statusInsideQueue(ctx, signal) {
 async function getRepositoryStatus(ctx, signal) {
   return withRepositoryMutation(ctx, () => statusInsideQueue(ctx, signal));
 }
+async function getRepositoryFileComparison(ctx, file, revision, signal) {
+  var _a;
+  validPath(file.path);
+  if (file.oldPath) validPath(file.oldPath);
+  const change2 = revision ? (await getChangeDetails(ctx, revision, signal)).change : ctx.backend === "jj" ? (await getChangeDetails(ctx, (await getRepositoryStatus(ctx, signal)).token, signal)).change : null;
+  const baseSha = change2 ? (_a = change2.parents) == null ? void 0 : _a[0] : await head(ctx, signal);
+  const base = {
+    ...baseSha ? await revisionInfo(ctx, baseSha, signal) : { sha: (change2 == null ? void 0 : change2.sha) || "empty", shortSha: "Empty", subject: "Empty file", date: "", relative: "" },
+    path: file.oldPath || file.path,
+    absent: !baseSha || file.status.startsWith("A") || file.status.startsWith("?")
+  };
+  const current = revision && change2 ? { sha: change2.sha, shortSha: change2.shortSha, subject: change2.subject, author: change2.author, date: change2.date, relative: "", path: file.path } : workcopy(file.path);
+  current.absent = file.status.startsWith("D");
+  return { base, current };
+}
+var JJ_FILESET_LIMIT = 24e3;
+async function prepareJjOperation(ctx, args) {
+  var _a;
+  const output = await jjOutput(ctx, ["--no-integrate-operation", ...args], void 0, true);
+  const operation = (_a = output.stderr.match(/--no-integrate-operation was requested: ([0-9a-f]+)\s*$/)) == null ? void 0 : _a[1];
+  if (!operation) throw new Error("Jujutsu did not report the prepared operation. No prepared changes were applied.");
+  return operation;
+}
+async function commitJjSelection(ctx, paths, description, allSelected) {
+  if (allSelected) {
+    await jj2(ctx, ["commit", "-m", description], void 0, true);
+    return;
+  }
+  const batches = [];
+  let batch = "";
+  for (const value of paths) {
+    const fileset = `root-file:${JSON.stringify(value)}`;
+    if (fileset.length > JJ_FILESET_LIMIT) throw new Error("A selected file path exceeds the command-line limit.");
+    if (batch && batch.length + 3 + fileset.length > JJ_FILESET_LIMIT) {
+      batches.push(batch);
+      batch = "";
+    }
+    batch = batch ? `${batch} | ${fileset}` : fileset;
+  }
+  if (batch) batches.push(batch);
+  if (batches.length === 1) {
+    await jj2(ctx, ["commit", "-m", description, "--", batches[0]], void 0, true);
+    return;
+  }
+  let operation = await prepareJjOperation(ctx, ["commit", "-m", description, "--", batches[0]]);
+  for (const fileset of batches.slice(1))
+    operation = await prepareJjOperation(ctx, [
+      "--at-operation",
+      operation,
+      "squash",
+      "--from",
+      "@",
+      "--into",
+      "@-",
+      "--keep-emptied",
+      "--use-destination-message",
+      "--",
+      fileset
+    ]);
+  await jj2(ctx, ["op", "integrate", operation], void 0, true);
+}
 async function createChange(ctx, paths, description, expectedToken) {
   if (!description.trim() || description.includes("\0")) throw new Error("Enter a change description.");
   const selected = [...new Set(paths.map((value) => validPath(value)))];
@@ -650,9 +719,7 @@ async function createChange(ctx, paths, description, expectedToken) {
     if (ctx.backend === "jj") {
       if ((await jj2(ctx, ["log", "-G", "-r", "@", "-T", "conflict"])).trim() === "true")
         throw new Error("Resolve conflicts before creating a change.");
-      const filesets = completePaths.map((value) => `root-file:${JSON.stringify(value)}`);
-      if (filesets.join(" | ").length > 24e3) throw new Error("Select fewer files for this change.");
-      await jj2(ctx, ["commit", "-m", description, "--", filesets.join(" | ")], void 0, true);
+      await commitJjSelection(ctx, completePaths, description, selected.length === status.files.length);
       return;
     }
     let merging = false;
@@ -1441,10 +1508,9 @@ var displayDate = (value) => {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
 };
 var GitRepositoryView = class extends import_obsidian.ItemView {
-  constructor(leaf, host) {
+  constructor(leaf, host, visits = /* @__PURE__ */ new Map()) {
     super(leaf);
     this.route = null;
-    this.visits = /* @__PURE__ */ new Map();
     this.state = null;
     this.job = null;
     this.generation = 0;
@@ -1472,6 +1538,7 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
     this.aiButton = null;
     this.folderSelections = /* @__PURE__ */ new Map();
     this.host = host;
+    this.visits = visits;
     this.scope = new import_obsidian.Scope(this.app.scope);
     this.scope.register(["Mod"], "Enter", (event) => {
       var _a;
@@ -1498,11 +1565,11 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
     this.render();
   }
   async onClose() {
-    var _a, _b;
+    var _a, _b, _c, _d;
     this.rememberScroll();
     this.closed = true;
     (_a = this.job) == null ? void 0 : _a.abort();
-    (_b = this.aiJob) == null ? void 0 : _b.abort();
+    if (!((_c = (_b = this.host).preserveRepositoryActivity) == null ? void 0 : _c.call(_b, this.leaf))) (_d = this.aiJob) == null ? void 0 : _d.abort();
     this.generation++;
   }
   getState() {
@@ -1525,11 +1592,15 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
       state = { query: "", scroll: 0, collapsed: /* @__PURE__ */ new Set(), selected: /* @__PURE__ */ new Set(), description: "", initialized: false, pages: 1 };
       this.visits.set(key, state);
       if (this.visits.size > 60) {
-        const evict = [...this.visits.keys()].find((candidate) => candidate !== key && !candidate.includes("\nchanges\n"));
+        const evict = [...this.visits.keys()].find((candidate) => {
+          var _a2;
+          return candidate !== key && !candidate.includes("\nchanges\n") && !((_a2 = this.visits.get(candidate)) == null ? void 0 : _a2.activity);
+        });
         if (evict) this.visits.delete(evict);
       }
     }
     this.state = state;
+    this.adoptActivity(state);
     this.changes = [];
     this.anchor = void 0;
     this.details = null;
@@ -1539,12 +1610,57 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
     this.pendingCount = 0;
     this.syncState = { synced: [], warning: "" };
     this.remoteHealth = null;
+    const operationError = state.operationError;
+    delete state.operationError;
     await this.loadRoute(false, route.kind === "changes" ? route.paths : void 0);
+    if (operationError && !this.closed && this.state === state) {
+      this.error = operationError;
+      this.updateFooter();
+    }
   }
   async refresh() {
     if (!this.mutating) {
       this.rememberScroll();
       await this.loadRoute(false);
+    }
+  }
+  adoptActivity(state) {
+    const activity = state.activity;
+    this.mutating = !!activity;
+    this.aiJob = (activity == null ? void 0 : activity.kind) === "generate" ? activity.controller || null : null;
+    this.remoteAction = (activity == null ? void 0 : activity.kind) === "push" || (activity == null ? void 0 : activity.kind) === "pull" ? activity.kind : null;
+  }
+  beginActivity(state, activity) {
+    state.activity = activity;
+    this.adoptActivity(state);
+  }
+  activityError(state, error2) {
+    if (!this.closed && this.state === state) this.error = error2;
+    else state.operationError = error2;
+  }
+  finishActivity(state, activity, refresh) {
+    var _a, _b;
+    if (state.activity !== activity) return;
+    delete state.activity;
+    if (!this.closed && this.state === state) this.adoptActivity(state);
+    else (_b = (_a = this.host).repositoryVisitUpdated) == null ? void 0 : _b.call(_a, state, refresh);
+  }
+  updateVisit(state, refresh) {
+    if (this.closed || this.state !== state) return;
+    const operationError = state.operationError;
+    delete state.operationError;
+    this.adoptActivity(state);
+    if (refresh && !this.mutating) {
+      this.rememberScroll();
+      void this.loadRoute(false).then(() => {
+        if (operationError && !this.closed && this.state === state) {
+          this.error = operationError;
+          this.updateFooter();
+        }
+      });
+    } else {
+      if (operationError) this.error = operationError;
+      this.render();
     }
   }
   updateNavigation() {
@@ -1666,10 +1782,10 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
     this.back = this.actionButton(heading, "arrow-left", "Back", () => this.host.navigationBack());
     this.forward = this.actionButton(heading, "arrow-right", "Forward", () => this.host.navigationForward());
     const route = this.route;
+    if (route && (route.kind !== "log" || route.path)) this.actionButton(heading, REPOSITORY_HISTORY_ICON, "Repository history", () => this.navigate({ kind: "log", context: route.context }));
     const title = (route == null ? void 0 : route.kind) === "changes" ? "VCS Pending Changes" : (route == null ? void 0 : route.kind) === "details" ? "Change details" : (route == null ? void 0 : route.path) ? route.path.split("/").pop() : "Repository history";
     heading.createDiv({ cls: "lgd-repository-title", text: title, attr: { title: (route == null ? void 0 : route.kind) === "log" && route.path ? route.path : title } });
     if (route) {
-      if (route.kind !== "log" || route.path) this.actionButton(heading, REPOSITORY_HISTORY_ICON, "Repository history", () => this.navigate({ kind: "log", context: route.context }));
       if (route.kind !== "changes") this.actionButton(heading, "git-commit-horizontal", "VCS Pending Changes", () => this.navigate({ kind: "changes", context: route.context }));
       if (route.kind === "changes" && route.context.backend === "jj") this.actionButton(heading, "camera", "Snapshot working copy", () => {
         void this.snapshot();
@@ -1691,29 +1807,15 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
       heading.oncontextmenu = location.oncontextmenu = (event) => this.remoteMenu(event);
     }
     this.renderRemoteHealth(root);
-    if ((route == null ? void 0 : route.kind) === "log" || (route == null ? void 0 : route.kind) === "changes") {
-      const filter = route.kind === "changes" ? root.createDiv({ cls: "lgd-repository-filter-row" }) : root;
+    if (route) {
+      const filter = route.kind === "log" ? root : root.createDiv({ cls: "lgd-repository-filter-row" });
       this.query = filter.createEl("input", { cls: "lgd-history-filter", type: "search", placeholder: route.kind === "log" ? "Filter loaded changes" : "Filter files", attr: { "aria-label": route.kind === "log" ? "Filter loaded changes" : "Filter files" } });
       this.query.value = ((_a = this.state) == null ? void 0 : _a.query) || "";
       this.query.oninput = () => {
         if (this.state) this.state.query = this.query.value;
         this.renderBody();
       };
-      if (route.kind === "changes") {
-        const layout = filter.createDiv({ cls: "lgd-repository-layout" });
-        const label = layout.createEl("label", { text: "View" });
-        const select = label.createEl("select", { cls: "dropdown", attr: { "aria-label": "Pending files view" } });
-        select.createEl("option", { text: "File Tree", attr: { value: "tree" } });
-        select.createEl("option", { text: "File List", attr: { value: "list" } });
-        select.value = this.host.settings.pendingChangesView || "tree";
-        select.disabled = this.loading || this.mutating;
-        select.onchange = () => {
-          this.host.settings.pendingChangesView = select.value === "list" ? "list" : "tree";
-          this.renderBody();
-          this.updateSelection();
-          if (this.host.saveSettings) void this.run(() => this.host.saveSettings());
-        };
-      }
+      if (route.kind !== "log") this.renderFileLayout(filter, route.kind);
     }
     this.body = root.createDiv({ cls: "lgd-repository-body" });
     this.body.addEventListener("keydown", (event) => this.moveFocus(event));
@@ -1731,6 +1833,22 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
     this.updateNavigation();
     this.body.scrollTop = ((_b = this.state) == null ? void 0 : _b.scroll) || 0;
     this.setMutationDisabled();
+  }
+  renderFileLayout(parent, kind) {
+    const setting = kind === "changes" ? "pendingChangesView" : "changeDetailsView";
+    const layout = parent.createDiv({ cls: "lgd-repository-layout" });
+    const label = layout.createEl("label", { text: "View" });
+    const select = label.createEl("select", { cls: "dropdown", attr: { "aria-label": kind === "changes" ? "Pending files view" : "Affected files view" } });
+    select.createEl("option", { text: "File Tree", attr: { value: "tree" } });
+    select.createEl("option", { text: "File List", attr: { value: "list" } });
+    select.value = this.host.settings[setting] || "tree";
+    select.disabled = this.loading || this.mutating;
+    select.onchange = () => {
+      this.host.settings[setting] = select.value === "list" ? "list" : "tree";
+      this.renderBody();
+      this.updateSelection();
+      if (this.host.saveSettings) void this.run(() => this.host.saveSettings());
+    };
   }
   renderRemoteHealth(root) {
     var _a, _b;
@@ -1836,8 +1954,9 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
           parent.onclick = () => this.navigate({ kind: "details", context: route.context, sha });
         }
       }
-      this.renderFiles(body, files, false, route);
-      if (!files.length) this.empty("No changed files.");
+      const matching = files.filter((file) => [file.path, file.oldPath || ""].some((path5) => path5.toLocaleLowerCase().includes(query)));
+      this.renderFiles(body, matching, false, route);
+      if (!matching.length) this.empty(query ? "No files match." : "No changed files.");
     } else if ((route == null ? void 0 : route.kind) === "changes" && this.status) {
       body.removeAttribute("role");
       body.removeAttribute("aria-label");
@@ -1853,7 +1972,7 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
   }
   renderFiles(container, files, selecting, route) {
     const root = { folders: /* @__PURE__ */ new Map(), files: [], path: "" };
-    const flat = selecting && this.host.settings.pendingChangesView === "list";
+    const flat = (selecting ? this.host.settings.pendingChangesView : this.host.settings.changeDetailsView) === "list";
     for (const file of files) {
       let node = root;
       const parts = flat ? [] : file.path.split("/").slice(0, -1);
@@ -1863,7 +1982,8 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
       }
       node.files.push(file);
     }
-    const tree = container.createDiv({ cls: flat ? "lgd-repository-tree lgd-repository-list" : "lgd-repository-tree", attr: { role: "group", "aria-label": selecting ? "Pending files" : "Affected files" } });
+    const cls = (flat ? "lgd-repository-tree lgd-repository-list" : "lgd-repository-tree") + (!selecting && files.length > 300 ? " lgd-repository-large" : "");
+    const tree = container.createDiv({ cls, attr: { role: "group", "aria-label": selecting ? "Pending files" : "Affected files" } });
     const renderNode = (parent, node) => {
       var _a, _b, _c;
       for (const [name, child] of [...node.folders].sort(([a], [b]) => a.localeCompare(b))) {
@@ -1956,10 +2076,14 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
             this.updateSelection();
           };
         }
+        if (!flat) {
+          const icon = row.createSpan({ cls: "lgd-repository-file-icon" });
+          (0, import_obsidian.setIcon)(icon, "file-text");
+        }
         const name = row.createEl("button", { cls: "lgd-repository-filename", attr: { type: "button", title: file.oldPath ? `${file.oldPath} \u2192 ${file.path}` : file.path } });
         name.createSpan({ cls: "lgd-repository-filename-text", text: file.path.split("/").pop() });
         const folderPath = file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "";
-        if (selecting && folderPath) name.createSpan({ cls: "lgd-repository-file-path", text: folderPath });
+        if ((selecting || flat) && folderPath) name.createSpan({ cls: "lgd-repository-file-path", text: folderPath });
         const revision = route.kind === "details" ? route.sha : void 0;
         name.onclick = () => {
           if (!this.mutating) void this.run(() => this.host.openRepositoryFile(route.context, file.path, revision));
@@ -1970,6 +2094,9 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
           event.preventDefault();
           event.stopPropagation();
           const menu = new import_obsidian.Menu();
+          menu.addItem((item) => item.setTitle("Compare with previous version").setIcon("git-compare").setDisabled(this.mutating || !file.path.toLowerCase().endsWith(".md")).onClick(() => {
+            if (!this.closed && !this.mutating && this.route === route) return this.run(() => this.host.compareRepositoryFile(route.context, file, revision));
+          }));
           menu.addItem((item) => item.setTitle("VCS History").setIcon(FILE_HISTORY_ICON).onClick(() => this.run(() => this.host.openRepositoryFile(route.context, file.path, revision))));
           if (this.host.explainRepository) menu.addItem((item) => item.setTitle("Explain").setIcon("sparkles").onClick(() => this.run(() => {
             var _a2;
@@ -2011,10 +2138,15 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
       menu.showAtMouseEvent(event);
     };
     if (this.host.generateDescription) {
-      this.aiButton = this.actionButton(selection, "sparkles", "Generate description", () => {
-        if (this.aiJob) this.aiJob.abort();
-        else void this.generateDescription();
-      });
+      this.aiButton = this.actionButton(
+        selection,
+        this.aiJob ? "x" : "sparkles",
+        this.aiJob ? "Cancel generation" : "Generate description",
+        () => {
+          if (this.aiJob) this.aiJob.abort();
+          else void this.generateDescription();
+        }
+      );
     }
     const description = composer.createEl("textarea", { cls: "lgd-repository-description", placeholder: "Description", attr: { "aria-label": "Change description", rows: "3" } });
     description.value = state.description;
@@ -2079,8 +2211,8 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
   async generateDescription() {
     const route = this.route, state = this.state, status = this.status;
     if (this.mutating || this.loading || !route || !(state == null ? void 0 : state.selected.size) || !status || !this.host.generateDescription) return;
-    const job = this.aiJob = new AbortController();
-    this.mutating = true;
+    const job = new AbortController(), activity = { kind: "generate", controller: job };
+    this.beginActivity(state, activity);
     this.error = "";
     if (this.aiButton) {
       (0, import_obsidian.setIcon)(this.aiButton, "x");
@@ -2090,26 +2222,25 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
     this.setMutationDisabled();
     try {
       const description = await this.host.generateDescription(route.context, [...state.selected], status.token, job.signal);
-      if (!job.signal.aborted && !this.closed && this.route === route) state.description = description;
+      if (!job.signal.aborted && state.activity === activity) state.description = description;
     } catch (error2) {
-      if (!job.signal.aborted && this.route === route) this.error = errorMessage(error2);
+      if (!job.signal.aborted) this.activityError(state, errorMessage(error2));
     } finally {
-      if (this.aiJob === job) {
-        this.aiJob = null;
-        this.mutating = false;
-        if (!this.closed) this.render();
-      }
+      const current = !this.closed && this.state === state;
+      this.finishActivity(state, activity, false);
+      if (current) this.render();
     }
   }
   async submit() {
     const route = this.route, state = this.state, status = this.status;
     if (this.closed || this.mutating || this.loading || (route == null ? void 0 : route.kind) !== "changes" || !(state == null ? void 0 : state.selected.size) || !state.description.trim() || !status) return;
+    const activity = { kind: "submit" };
     this.rememberScroll();
-    this.mutating = true;
+    this.beginActivity(state, activity);
     this.error = "";
     this.setMutationDisabled();
     const paths = [...state.selected], description = state.description;
-    let saved = false;
+    let saved = false, failed = false;
     try {
       await createChange(route.context, paths, description, status.token);
       saved = true;
@@ -2118,20 +2249,24 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
       await this.host.repositoryChanged(route.context);
       if (!this.closed) new import_obsidian.Notice("Change created.");
     } catch (error2) {
-      if (!this.closed && this.route === route) this.error = saved ? `Change created. Refresh failed: ${errorMessage(error2)}` : errorMessage(error2);
+      failed = true;
+      this.activityError(state, saved ? `Change created. Refresh failed: ${errorMessage(error2)}` : errorMessage(error2));
     } finally {
-      this.mutating = false;
-      if (!this.closed) {
+      const current = !this.closed && this.state === state;
+      this.finishActivity(state, activity, saved && !failed);
+      if (current) {
         if (this.route === route && saved && !this.error) await this.loadRoute(false);
         else this.render();
       }
     }
   }
   async snapshot() {
-    const route = this.route;
-    if (this.closed || this.mutating || this.loading || (route == null ? void 0 : route.context.backend) !== "jj") return;
+    const route = this.route, state = this.state;
+    if (this.closed || this.mutating || this.loading || !state || (route == null ? void 0 : route.context.backend) !== "jj") return;
+    const activity = { kind: "snapshot" };
+    let failed = false;
     this.rememberScroll();
-    this.mutating = true;
+    this.beginActivity(state, activity);
     this.error = "";
     this.setMutationDisabled();
     try {
@@ -2139,10 +2274,12 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
       await this.host.repositoryChanged(route.context);
       if (!this.closed) new import_obsidian.Notice("Snapshot saved.");
     } catch (error2) {
-      if (!this.closed && this.route === route) this.error = errorMessage(error2);
+      failed = true;
+      this.activityError(state, errorMessage(error2));
     } finally {
-      this.mutating = false;
-      if (!this.closed) {
+      const current = !this.closed && this.state === state;
+      this.finishActivity(state, activity, !failed);
+      if (current) {
         if (this.route === route && !this.error) await this.loadRoute(false);
         else this.render();
       }
@@ -2158,22 +2295,22 @@ var GitRepositoryView = class extends import_obsidian.ItemView {
     menu.showAtMouseEvent(event);
   }
   async remote(action, revision) {
-    const route = this.route;
-    if (this.closed || this.loading || this.mutating || !route) return;
+    const route = this.route, state = this.state;
+    if (this.closed || this.loading || this.mutating || !route || !state) return;
     if (!this.host.syncRepository) return;
+    const activity = { kind: action };
     this.rememberScroll();
-    this.mutating = true;
-    this.remoteAction = action;
+    this.beginActivity(state, activity);
     this.error = "";
     this.setMutationDisabled();
     try {
       await this.host.syncRepository(route.context, action, revision);
     } catch (error2) {
-      if (!this.closed && this.route === route) this.error = errorMessage(error2);
+      this.activityError(state, errorMessage(error2));
     } finally {
-      this.mutating = false;
-      this.remoteAction = null;
-      if (!this.closed) {
+      const current = !this.closed && this.state === state;
+      this.finishActivity(state, activity, true);
+      if (current) {
         if (this.route === route) {
           const operationError = this.error;
           await this.loadRoute(false);
@@ -2303,8 +2440,9 @@ var ExplainView = class extends import_obsidian2.ItemView {
 // src/ai.ts
 var import_child_process5 = require("child_process");
 var import_os = require("os");
+var LEGACY_DESCRIPTION_PROMPT = "Write a concise commit/change description for the selected changes. Start with one imperative subject line, at most 72 characters. Add a short body only when useful. Focus on the business intent and resulting behavior. Return only the description, without a code fence or preamble. Use the language of the source documents.";
 var AI_PROMPTS = {
-  description: "Write a concise commit/change description for the selected changes. Start with one imperative subject line, at most 72 characters. Add a short body only when useful. Focus on the business intent and resulting behavior. Return only the description, without a code fence or preamble. Use the language of the source documents.",
+  description: "Write a concise commit/change description for the selected changes. Start with one imperative subject line. Add a short body only when useful. Focus on the business intent and resulting behavior. Return only the description, without a code fence or preamble. Use the language of the source documents.",
   explain: "Explain the supplied document or changes to a Product Owner. Focus on purpose, behavior, business rules and acceptance criteria. For differences, explain what changed and its practical impact. Be very brief: at most 4 short paragraphs and 220 words. Use the language of the source documents. Return only the explanation, without a preamble. Do not invent context or claim that omitted content was reviewed."
 };
 var DEFAULT_AI = {
@@ -2335,12 +2473,13 @@ function mergeAi(value) {
   const stored = value && typeof value === "object" ? value : {};
   const task = (purpose) => {
     const input = stored[purpose];
+    const prompt = (input == null ? void 0 : input.prompt) === LEGACY_DESCRIPTION_PROMPT && purpose === "description" ? AI_PROMPTS.description : input == null ? void 0 : input.prompt;
     const result = {
       provider: input && ["copilot", "codex", "claude"].includes(input.provider) ? input.provider : "copilot",
       executable: typeof (input == null ? void 0 : input.executable) === "string" ? input.executable : "",
       model: typeof (input == null ? void 0 : input.model) === "string" ? input.model : "",
       effort: typeof (input == null ? void 0 : input.effort) === "string" ? input.effort : "",
-      prompt: typeof (input == null ? void 0 : input.prompt) === "string" && input.prompt.trim() ? input.prompt : AI_PROMPTS[purpose]
+      prompt: typeof prompt === "string" && prompt.trim() ? prompt : AI_PROMPTS[purpose]
     };
     if (!aiEfforts(result.provider, result.model).includes(result.effort)) result.effort = "";
     return result;
@@ -3906,16 +4045,40 @@ var HistoryController = class {
         return newWorkcopy && (c.kind === "workcopy" || c.sha === ((_a2 = newWorkcopy.headCommit) == null ? void 0 : _a2.sha)) ? newWorkcopy : c;
       });
       selected = selected.filter((c, index) => selected.findIndex((other) => other.sha === c.sha) === index);
-      const opened = Object.keys(this.state.expanded || {});
+      const expanded = { ...this.state.expanded }, opened = Object.keys(expanded);
+      if (newWorkcopy == null ? void 0 : newWorkcopy.headCommit) {
+        const merged = opened.find((sha) => {
+          var _a2;
+          const previous2 = (_a2 = this.state.entry) == null ? void 0 : _a2.commits.find((c) => c.sha === sha);
+          return sha === newWorkcopy.headCommit.sha || !!((previous2 == null ? void 0 : previous2.changeId) && previous2.changeId === newWorkcopy.headCommit.changeId);
+        });
+        if (merged) {
+          if (!expanded[WORKCOPY]) expanded[WORKCOPY] = expanded[merged];
+          delete expanded[merged];
+          opened.splice(opened.indexOf(merged), 1);
+          if (!opened.includes(WORKCOPY)) opened.push(WORKCOPY);
+        }
+      }
+      if ((oldWorkcopy == null ? void 0 : oldWorkcopy.headCommit) && opened.includes(WORKCOPY)) {
+        const split = entry.commits.find((c) => c.kind !== "workcopy" && (c.sha === oldWorkcopy.headCommit.sha || !!(c.changeId && c.changeId === oldWorkcopy.headCommit.changeId)));
+        if (split && !opened.includes(split.sha)) {
+          if (expanded[WORKCOPY]) expanded[split.sha] = { commits: [], loading: false, limit: expanded[WORKCOPY].limit, hasMore: false };
+          opened.push(split.sha);
+        }
+      }
+      for (const sha of Object.keys(expanded)) if (!entry.commits.some((c) => c.sha === sha)) delete expanded[sha];
       selected = selected.map((c) => {
         if (c.kind === "workcopy" || !c.changeId || entry.commits.some((item) => item.sha === c.sha)) return c;
-        const parent = entry.commits.find((item) => item.changeId === c.changeId);
+        const parent = entry.commits.find((item) => {
+          var _a2;
+          return item.changeId === c.changeId || ((_a2 = item.headCommit) == null ? void 0 : _a2.changeId) === c.changeId;
+        });
         if (!parent) return c;
         if (!opened.includes(parent.sha)) opened.push(parent.sha);
         return { ...c, groupId: parent.sha, snapshot: true };
       });
       if ((newWorkcopy == null ? void 0 : newWorkcopy.changeId) && newWorkcopy.changeId !== (oldWorkcopy == null ? void 0 : oldWorkcopy.changeId) && !opened.includes(WORKCOPY)) opened.push(WORKCOPY);
-      this.state = { ...this.state, entry, selected, loading: false, error: null };
+      this.state = { ...this.state, entry, selected, expanded, loading: false, error: null };
       this.emit();
       for (const sha of opened) if (entry.context.backend === "jj") await this.expand(sha, true);
     } catch (error2) {
@@ -4050,7 +4213,7 @@ function historyStatus(state) {
 // src/historyView.ts
 var HISTORY_VIEW_TYPE = "live-git-diff-history";
 var GitHistoryView = class extends import_obsidian5.ItemView {
-  constructor(leaf, host) {
+  constructor(leaf, host, visit = null) {
     super(leaf);
     this.fileTitleEl = null;
     this.listEl = null;
@@ -4083,6 +4246,13 @@ var GitHistoryView = class extends import_obsidian5.ItemView {
       var _a, _b;
       return (_b = (_a = host.historyWorkcopyText) == null ? void 0 : _a.call(host, filePath)) != null ? _b : Promise.resolve(void 0);
     });
+    this.restoredVisit = visit;
+    if (visit) {
+      const expanded = {};
+      for (const [sha, group] of Object.entries(visit.state.expanded || {})) expanded[sha] = { ...group, loading: false };
+      this.controller.state = { ...visit.state, loading: false, expanded };
+      this.historicalContext = visit.historicalContext;
+    }
     this.scope = new import_obsidian5.Scope(this.app.scope);
     this.scope.register(["Mod"], "Enter", (event) => {
       if (!this.contentEl.contains(this.contentEl.ownerDocument.activeElement) || event.isComposing) return;
@@ -4100,7 +4270,7 @@ var GitHistoryView = class extends import_obsidian5.ItemView {
     return FILE_HISTORY_ICON;
   }
   async onOpen() {
-    var _a;
+    var _a, _b;
     const root = this.contentEl;
     root.empty();
     root.addClass("lgd-history");
@@ -4110,14 +4280,14 @@ var GitHistoryView = class extends import_obsidian5.ItemView {
       this.backEl = heading.createEl("button", { cls: "clickable-icon", attr: { "aria-label": "Back", title: "Back" } });
       (0, import_obsidian5.setIcon)(this.backEl, "arrow-left");
       this.backEl.onclick = () => {
-        var _a2, _b;
-        return (_b = (_a2 = this.host).navigationBack) == null ? void 0 : _b.call(_a2);
+        var _a2, _b2;
+        return (_b2 = (_a2 = this.host).navigationBack) == null ? void 0 : _b2.call(_a2);
       };
       this.forwardEl = heading.createEl("button", { cls: "clickable-icon", attr: { "aria-label": "Forward", title: "Forward" } });
       (0, import_obsidian5.setIcon)(this.forwardEl, "arrow-right");
       this.forwardEl.onclick = () => {
-        var _a2, _b;
-        return (_b = (_a2 = this.host).navigationForward) == null ? void 0 : _b.call(_a2);
+        var _a2, _b2;
+        return (_b2 = (_a2 = this.host).navigationForward) == null ? void 0 : _b2.call(_a2);
       };
       this.updateNavigation();
     }
@@ -4125,10 +4295,10 @@ var GitHistoryView = class extends import_obsidian5.ItemView {
       const repo = heading.createEl("button", { cls: "clickable-icon", attr: { "aria-label": "Repository history", title: "Repository history" } });
       (0, import_obsidian5.setIcon)(repo, REPOSITORY_HISTORY_ICON);
       repo.onclick = () => {
-        var _a2, _b, _c;
+        var _a2, _b2, _c;
         const context = (_a2 = this.controller.state.entry) == null ? void 0 : _a2.context;
         if (context && this.host.openRepositoryHistory) void this.host.openRepositoryHistory(context);
-        else void ((_c = (_b = this.host).openRepository) == null ? void 0 : _c.call(_b));
+        else void ((_c = (_b2 = this.host).openRepository) == null ? void 0 : _c.call(_b2));
       };
     }
     this.contextEl = heading.createSpan({ cls: "lgd-history-context", attr: { role: "status", "aria-live": "polite" } });
@@ -4165,21 +4335,38 @@ var GitHistoryView = class extends import_obsidian5.ItemView {
     this.activeReviewEl = actions.createDiv({ cls: "lgd-history-active", attr: { role: "status", "aria-live": "polite" } });
     this.footerEl = root.createDiv({ cls: "lgd-history-footer", attr: { role: "status", "aria-live": "polite" } });
     this.renderState(this.controller.state);
+    if ((_b = this.restoredVisit) == null ? void 0 : _b.state.file) {
+      this.queryEl.value = this.restoredVisit.query;
+      this.renderState(this.controller.state);
+      this.listEl.scrollTop = this.restoredVisit.scroll;
+    }
   }
   async onClose() {
-    var _a, _b, _c;
+    var _a, _b, _c, _d, _e;
+    (_d = (_c = this.host).historyViewClosed) == null ? void 0 : _d.call(_c, this, {
+      state: this.controller.state,
+      historicalContext: this.historicalContext,
+      query: ((_a = this.queryEl) == null ? void 0 : _a.value) || "",
+      scroll: ((_b = this.listEl) == null ? void 0 : _b.scrollTop) || 0
+    });
     this.closed = true;
-    (_a = this.resizeObserver) == null ? void 0 : _a.disconnect();
+    (_e = this.resizeObserver) == null ? void 0 : _e.disconnect();
     this.controller.dispose();
-    (_c = (_b = this.host).historyViewClosed) == null ? void 0 : _c.call(_b);
+  }
+  async showFile(file) {
+    const previous = this.controller.state.file;
+    const refresh = this.restoredVisit && file && !this.controller.state.unavailable && file.path === (previous == null ? void 0 : previous.path) && file.historicalHead === previous.historicalHead;
+    this.restoredVisit = null;
+    if (refresh) await this.controller.refresh();
+    else await this.controller.setFile(file);
   }
   async setFile(file) {
     this.historicalContext = null;
-    await this.controller.setFile(file ? { path: file.path, name: file.name } : null);
+    await this.showFile(file ? { path: file.path, name: file.name } : null);
   }
   async setHistoricalFile(filePath, context, head2) {
     this.historicalContext = context;
-    await this.controller.setFile({ path: filePath, name: filePath.split("/").pop(), historicalHead: head2 });
+    await this.showFile({ path: filePath, name: filePath.split("/").pop(), historicalHead: head2 });
   }
   updateNavigation() {
     var _a, _b;
@@ -4431,7 +4618,7 @@ ${commit.path}`);
     for (const [sha, group] of Object.entries(state.expanded || {})) {
       const parent = this.rows.get(sha);
       if (!parent || parent.parentElement !== list) continue;
-      const text = group.loading ? "Loading snapshots\u2026" : group.error || (!group.commits.length ? "No earlier changes to this note." : "");
+      const text = group.loading ? "Loading snapshots\u2026" : group.error || (!group.commits.length && !group.hasMore ? "No earlier changes to this note." : "");
       if (text) {
         const status = list.createDiv({ cls: "lgd-history-evolution-status", text });
         parent.after(status);
@@ -5769,6 +5956,7 @@ var DEFAULT_SETTINGS = {
   baseRef: "main",
   logLimit: 50,
   pendingChangesView: "tree",
+  changeDetailsView: "tree",
   debug: false,
   ai: mergeAi(DEFAULT_AI),
   comparisonDefaultsVersion: 1
@@ -5843,6 +6031,7 @@ function mergeSettings(loaded) {
     baseRefMode: !l.comparisonDefaultsVersion && l.baseRefMode === "head" ? "file-prev" : l.baseRefMode || DEFAULT_SETTINGS.baseRefMode,
     comparisonDefaultsVersion: 1,
     pendingChangesView: l.pendingChangesView === "list" ? "list" : "tree",
+    changeDetailsView: l.changeDetailsView === "list" ? "list" : "tree",
     // Nested object: a spread alone would replace the whole colors block with a
     // partial one from an older data.json and leave the new keys undefined.
     colors: { ...DEFAULT_SETTINGS.colors, ...l.colors || {} },
@@ -6019,6 +6208,8 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
     this.session = null;
     this.historyCache = new HistoryCache();
     this.repositoryCache = new RepositoryCache(() => this.scheduleCacheSave());
+    this.repositoryVisits = /* @__PURE__ */ new Map();
+    this.historyVisit = null;
     this.navigation = new NavigationTrail((route) => JSON.stringify(route.kind === "file" ? [route.kind, route.filePath, route.revision] : [route.kind, route.context.root, route.kind === "details" ? route.sha : route.kind === "log" ? route.path : route.paths]));
     this.cacheSaveTimer = null;
     this.navigationRequest = 0;
@@ -6040,9 +6231,12 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
     this.gitJob = null;
     this.opening = 0;
     this.openingFile = null;
-    this.historyOpening = 0;
-    this.historyCreation = null;
+    this.panelLeaf = null;
+    this.panelTransition = null;
+    this.panelSwitching = false;
+    this.workspaceReady = false;
     this.snapshotTimers = /* @__PURE__ */ new Map();
+    this.snapshotPendingFiles = /* @__PURE__ */ new Map();
     this.snapshotWorkspaces = /* @__PURE__ */ new Map();
     this.snapshotRibbon = null;
     this.snapshotRibbonContext = null;
@@ -6068,8 +6262,8 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
       var _a2;
       return new GitBaseView(leaf, this, (_a2 = this.participants.get(leaf)) == null ? void 0 : _a2.side);
     });
-    this.registerView(HISTORY_VIEW_TYPE, (leaf) => new GitHistoryView(leaf, this));
-    this.registerView(REPOSITORY_VIEW_TYPE, (leaf) => new GitRepositoryView(leaf, this));
+    this.registerView(HISTORY_VIEW_TYPE, (leaf) => new GitHistoryView(leaf, this, this.historyVisit));
+    this.registerView(REPOSITORY_VIEW_TYPE, (leaf) => new GitRepositoryView(leaf, this, this.repositoryVisits));
     this.registerView(EXPLAIN_VIEW_TYPE, (leaf) => new ExplainView(leaf));
     registerFileMenus(this, this);
     this.addSettingTab(new LiveGitDiffSettingTab(this.app, this));
@@ -6117,22 +6311,24 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
     (_c = this.snapshotRibbon) == null ? void 0 : _c.addClass("lgd-snapshot-action");
     if (this.snapshotRibbon) this.snapshotRibbon.hidden = true;
     this.registerEvent(this.app.workspace.on("quit", (tasks) => {
-      var _a2, _b2;
+      var _a2, _b2, _c2, _d;
       if (this.quitting) return;
       this.quitting = true;
       for (const timer of this.snapshotTimers.values()) clearTimeout(timer);
       this.snapshotTimers.clear();
+      const pending = [...this.snapshotPendingFiles.values()].map((item) => item.file);
+      this.snapshotPendingFiles.clear();
       if (this.snapshotRibbonTimer) clearTimeout(this.snapshotRibbonTimer);
       for (const leaf of this.app.workspace.getLeavesOfType(HISTORY_VIEW_TYPE)) {
-        const context = (_a2 = leaf.view.controller.state.entry) == null ? void 0 : _a2.context;
+        const context = leaf.view instanceof GitHistoryView ? (_a2 = leaf.view.controller.state.entry) == null ? void 0 : _a2.context : void 0;
         if (context) this.rememberSnapshotWorkspace(context);
       }
       for (const leaf of this.app.workspace.getLeavesOfType(REPOSITORY_VIEW_TYPE)) {
-        const context = (_b2 = leaf.view.currentRoute) == null ? void 0 : _b2.context;
+        const context = leaf.view instanceof GitRepositoryView ? (_b2 = leaf.view.currentRoute) == null ? void 0 : _b2.context : leaf.isDeferred ? (_d = (_c2 = leaf.getViewState().state) == null ? void 0 : _c2.route) == null ? void 0 : _d.context : void 0;
         if (context) this.rememberSnapshotWorkspace(context);
       }
       const active = this.app.workspace.getActiveFile();
-      tasks.add(() => this.snapshotBeforeQuit(active));
+      tasks.add(() => this.snapshotBeforeQuit(active, pending));
     }));
     this.registerMarkdownPostProcessor((element, context) => {
       var _a2;
@@ -6152,11 +6348,9 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
     }));
     this.registerEvent(this.app.workspace.on("resize", () => this.sync.attach()));
     this.registerEvent(this.app.vault.on("modify", (file) => {
-      var _a2, _b2, _c2, _d;
-      if (file instanceof import_obsidian9.TFile && (file.path === ((_a2 = this.session) == null ? void 0 : _a2.filePath) || file.path === ((_c2 = (_b2 = this.historyView()) == null ? void 0 : _b2.controller.state.file) == null ? void 0 : _c2.path))) {
-        void this.scheduleSavedSnapshot(file);
-      }
-      if (!this.isHistoricalPair() && file instanceof import_obsidian9.TFile && file.path === ((_d = this.session) == null ? void 0 : _d.filePath)) void this.externalChange(file);
+      var _a2;
+      if (file instanceof import_obsidian9.TFile) this.scheduleSavedSnapshot(file);
+      if (!this.isHistoricalPair() && file instanceof import_obsidian9.TFile && file.path === ((_a2 = this.session) == null ? void 0 : _a2.filePath)) void this.externalChange(file);
     }));
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
       var _a2, _b2;
@@ -6179,6 +6373,8 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
     }));
     this.app.workspace.onLayoutReady(() => {
       if (!this.disposed) {
+        this.workspaceReady = true;
+        if (!this.panelTransition) this.reconcileCommandPanel();
         if (!this.session) this.app.workspace.detachLeavesOfType(VIEW_TYPE);
         this.scheduleLayout();
         this.scheduleSnapshotRibbonUpdate();
@@ -6186,7 +6382,9 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
     });
   }
   onunload() {
+    var _a, _b;
     for (const job of this.remoteJobs.values()) job.abort();
+    for (const state of this.repositoryVisits.values()) (_b = (_a = state.activity) == null ? void 0 : _a.controller) == null ? void 0 : _b.abort();
     if (this.cacheSaveTimer) {
       clearTimeout(this.cacheSaveTimer);
       this.cacheSaveTimer = null;
@@ -6194,6 +6392,7 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
     }
     for (const timer of this.snapshotTimers.values()) clearTimeout(timer);
     this.snapshotTimers.clear();
+    this.snapshotPendingFiles.clear();
     if (this.snapshotRibbonTimer) clearTimeout(this.snapshotRibbonTimer);
     this.snapshotRibbonRequest++;
     this.disposed = true;
@@ -6212,33 +6411,33 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
     this.zones.dispose();
     clearColors();
   }
-  async scheduleSavedSnapshot(file) {
-    try {
-      const ctx = await resolveRepository(this.app, file);
-      this.rememberSnapshotWorkspace(ctx);
-      if (ctx.backend !== "jj" || this.disposed || this.quitting) return;
-      const key = ctx.workspaceRoot + "\0" + ctx.rel;
-      clearTimeout(this.snapshotTimers.get(key));
-      this.snapshotTimers.set(key, setTimeout(() => {
-        this.snapshotTimers.delete(key);
-        void this.snapshotSavedNote(file);
-      }, SNAPSHOT_DELAY));
-    } catch (error2) {
-      warn("Unable to schedule snapshot", error2);
-    }
+  scheduleSavedSnapshot(file) {
+    if (this.disposed || this.quitting) return;
+    const key = file.path, pending = { file };
+    this.snapshotPendingFiles.set(key, pending);
+    clearTimeout(this.snapshotTimers.get(key));
+    this.snapshotTimers.set(key, setTimeout(() => {
+      this.snapshotTimers.delete(key);
+      void this.snapshotSavedNote(file).finally(() => {
+        if (this.snapshotPendingFiles.get(key) === pending) this.snapshotPendingFiles.delete(key);
+      });
+    }, SNAPSHOT_DELAY));
   }
   async snapshotSavedNote(file) {
-    var _a, _b, _c, _d, _e, _f;
+    var _a, _b, _c, _d;
     if (this.disposed || this.quitting) return;
     try {
       const ctx = await resolveRepository(this.app, file);
       this.rememberSnapshotWorkspace(ctx);
       if (ctx.backend !== "jj" || this.disposed || this.quitting) return;
       if (!await snapshotNote(ctx)) return;
-      if (!this.disposed && ((_b = (_a = this.historyView()) == null ? void 0 : _a.controller.state.entry) == null ? void 0 : _b.context.workspaceRoot) === ctx.workspaceRoot) await ((_c = this.historyView()) == null ? void 0 : _c.controller.refresh());
+      if (this.disposed || this.quitting) return;
+      await this.repositoryChanged(ctx);
+      const repository = this.repositoryView();
+      if (((_a = repository == null ? void 0 : repository.currentRoute) == null ? void 0 : _a.context.root) === ctx.root) await repository.refresh();
     } catch (error2) {
       warn("Unable to snapshot saved note", error2);
-      if (((_e = (_d = this.historyView()) == null ? void 0 : _d.controller.state.file) == null ? void 0 : _e.path) === file.path) (_f = this.historyView()) == null ? void 0 : _f.controller.reportError(`Unable to snapshot saved note: ${error2}`);
+      if (((_c = (_b = this.historyView()) == null ? void 0 : _b.controller.state.file) == null ? void 0 : _c.path) === file.path) (_d = this.historyView()) == null ? void 0 : _d.controller.reportError(`Unable to snapshot saved note: ${error2}`);
     }
   }
   rememberSnapshotWorkspace(context) {
@@ -6301,9 +6500,16 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
       (_e = this.snapshotRibbon) == null ? void 0 : _e.setAttr("aria-busy", "false");
     }
   }
-  async snapshotBeforeQuit(active) {
+  async snapshotBeforeQuit(active, pending) {
     const candidates = [resolveRepositoryDirectory(this.app, "")];
-    if (active) candidates.push(resolveRepository(this.app, active));
+    const directories = /* @__PURE__ */ new Set();
+    for (const file of [...pending, ...active ? [active] : []]) {
+      const directory = file.path.slice(0, file.path.lastIndexOf("/") + 1);
+      if (!directories.has(directory)) {
+        directories.add(directory);
+        candidates.push(resolveRepository(this.app, file));
+      }
+    }
     for (const result of await Promise.allSettled(candidates)) {
       if (result.status === "fulfilled") this.rememberSnapshotWorkspace(result.value);
       else debug("No snapshot workspace could be resolved at quit", result.reason);
@@ -6362,6 +6568,7 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
       var _a;
       this.layoutPending = false;
       if (this.disposed) return;
+      if (this.workspaceReady && !this.panelTransition) this.reconcileCommandPanel();
       this.checkParticipants();
       this.updateActions();
       this.publishEditorMarks();
@@ -6450,14 +6657,65 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
   snapshotClosed(view) {
     if (!this.creating && this.participants.has(view.leaf)) this.closeReview(view.leaf);
   }
+  historyViewClosed(view, visit) {
+    if (!this.disposed && view.leaf === this.panelLeaf) this.historyVisit = visit;
+  }
+  preserveRepositoryActivity(leaf) {
+    return !this.disposed && (this.panelSwitching || !!this.panelLeaf && leaf !== this.panelLeaf);
+  }
+  repositoryVisitUpdated(state, refresh) {
+    var _a;
+    (_a = this.repositoryView()) == null ? void 0 : _a.updateVisit(state, refresh);
+  }
+  reconcileCommandPanel(preferred) {
+    const workspace = this.app.workspace;
+    const leaves = [...workspace.getLeavesOfType(HISTORY_VIEW_TYPE), ...workspace.getLeavesOfType(REPOSITORY_VIEW_TYPE)];
+    const keep = [preferred, this.panelLeaf, workspace.activeLeaf].find((leaf) => leaf && leaves.includes(leaf)) || leaves.find((leaf) => leaf.view instanceof GitHistoryView && leaf.view.controller.state.file || leaf.view instanceof GitRepositoryView && leaf.view.currentRoute) || leaves[0] || null;
+    this.panelLeaf = keep;
+    for (const leaf of leaves) if (leaf !== keep) leaf.detach();
+    return keep;
+  }
+  async commandPanel(type, request) {
+    while (this.panelTransition) {
+      try {
+        await this.panelTransition;
+      } catch (e) {
+      }
+      if (this.disposed || request !== this.navigationRequest) return null;
+    }
+    if (this.disposed || request !== this.navigationRequest) return null;
+    const existing = this.reconcileCommandPanel();
+    const leaf = existing || this.app.workspace.getRightLeaf(false);
+    if (!leaf) return null;
+    this.panelLeaf = leaf;
+    if (!existing || leaf.isDeferred || leaf.view.getViewType() !== type) {
+      let transition = null;
+      try {
+        this.panelSwitching = true;
+        transition = Promise.resolve().then(() => existing && leaf.isDeferred && leaf.getViewState().type === type ? leaf.loadIfDeferred() : leaf.setViewState({ type, active: true }));
+        this.panelTransition = transition;
+        await transition;
+      } catch (error2) {
+        if (!existing) leaf.detach();
+        throw error2;
+      } finally {
+        this.panelSwitching = false;
+        if (this.panelTransition === transition) this.panelTransition = null;
+        if (!this.disposed) this.reconcileCommandPanel(leaf);
+      }
+    }
+    return !this.disposed && request === this.navigationRequest ? leaf : null;
+  }
   historyView() {
     var _a;
-    const view = (_a = this.app.workspace.getLeavesOfType(HISTORY_VIEW_TYPE)[0]) == null ? void 0 : _a.view;
+    const leaves = this.app.workspace.getLeavesOfType(HISTORY_VIEW_TYPE);
+    const view = (_a = leaves.find((leaf) => leaf === this.panelLeaf) || leaves[0]) == null ? void 0 : _a.view;
     return view instanceof GitHistoryView ? view : null;
   }
   repositoryView() {
     var _a;
-    const view = (_a = this.app.workspace.getLeavesOfType(REPOSITORY_VIEW_TYPE)[0]) == null ? void 0 : _a.view;
+    const leaves = this.app.workspace.getLeavesOfType(REPOSITORY_VIEW_TYPE);
+    const view = (_a = leaves.find((leaf) => leaf === this.panelLeaf) || leaves[0]) == null ? void 0 : _a.view;
     return view instanceof GitRepositoryView ? view : null;
   }
   navigationState() {
@@ -6477,24 +6735,19 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
     (_c = this.repositoryView()) == null ? void 0 : _c.updateNavigation();
   }
   async showNavigation(route) {
-    var _a;
     const request = ++this.navigationRequest;
     try {
       if (route.kind === "file") {
         const file = this.app.vault.getAbstractFileByPath(route.filePath);
-        if (file instanceof import_obsidian9.TFile) await this.openHistory(file, false);
-        else if (route.context && route.revision) {
-          await this.openHistory(null, false);
-          if (request === this.navigationRequest) await ((_a = this.historyView()) == null ? void 0 : _a.setHistoricalFile(route.filePath, route.context, route.revision));
-        } else throw new Error("The file is no longer available.");
+        if (!(file instanceof import_obsidian9.TFile) && (!route.context || !route.revision)) throw new Error("The file is no longer available.");
+        await this.showHistory(
+          file instanceof import_obsidian9.TFile ? file : null,
+          request,
+          file instanceof import_obsidian9.TFile ? void 0 : { path: route.filePath, context: route.context, revision: route.revision }
+        );
       } else {
-        let view = this.repositoryView();
-        if (!view) {
-          const leaf = this.app.workspace.getRightLeaf(false);
-          if (!leaf) return;
-          await leaf.setViewState({ type: REPOSITORY_VIEW_TYPE, active: true });
-          view = leaf.view instanceof GitRepositoryView ? leaf.view : null;
-        }
+        const leaf = await this.commandPanel(REPOSITORY_VIEW_TYPE, request);
+        const view = (leaf == null ? void 0 : leaf.view) instanceof GitRepositoryView ? leaf.view : null;
         if (request !== this.navigationRequest || this.disposed || !view) return;
         await this.app.workspace.revealLeaf(view.leaf);
         if (request !== this.navigationRequest || this.disposed) return;
@@ -6511,27 +6764,37 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
     await this.showNavigation(route);
   }
   async contextRepository(target) {
+    var _a, _b;
     if (target instanceof import_obsidian9.TFile) return resolveRepository(this.app, target);
     if (target instanceof import_obsidian9.TFolder) return resolveRepositoryDirectory(this.app, target.path);
+    const active = (_a = this.app.workspace.getActiveViewOfType(import_obsidian9.MarkdownView)) == null ? void 0 : _a.file;
+    if (active instanceof import_obsidian9.TFile) return resolveRepository(this.app, active);
+    const view = (_b = this.app.workspace.activeLeaf) == null ? void 0 : _b.view;
+    if (view instanceof GitRepositoryView && view.currentRoute) return view.currentRoute.context;
+    if (view instanceof GitHistoryView && view.controller.state.entry) return view.controller.state.entry.context;
     const current = this.navigation.current;
     if (current && current.kind !== "file") return current.context;
     const file = this.contextFile();
     return file ? resolveRepository(this.app, file) : resolveRepositoryDirectory(this.app, "");
   }
   async openRepository(target) {
+    const request = ++this.navigationRequest;
     try {
       const context = await this.contextRepository(target);
+      if (this.disposed || request !== this.navigationRequest) return;
       await this.navigateRepository({ kind: "log", context, path: target instanceof import_obsidian9.TFolder ? context.rel || void 0 : void 0 });
     } catch (error2) {
-      new import_obsidian9.Notice(`Unable to open repository history: ${error2.message}`);
+      if (request === this.navigationRequest) new import_obsidian9.Notice(`Unable to open repository history: ${error2.message}`);
     }
   }
   async openChanges(target) {
+    const request = ++this.navigationRequest;
     try {
       const context = await this.contextRepository(target);
+      if (this.disposed || request !== this.navigationRequest) return;
       await this.navigateRepository({ kind: "changes", context, paths: target && context.rel ? [context.rel] : void 0 });
     } catch (error2) {
-      new import_obsidian9.Notice(`Unable to open pending changes: ${error2.message}`);
+      if (request === this.navigationRequest) new import_obsidian9.Notice(`Unable to open pending changes: ${error2.message}`);
     }
   }
   async openChangeDetails(context, sha) {
@@ -6567,6 +6830,21 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
       await this.app.workspace.getLeaf("tab").openFile(file);
     } catch (error2) {
       new import_obsidian9.Notice(error2.message);
+    }
+  }
+  async compareRepositoryFile(context, target, revision) {
+    if (this.openingFile) return;
+    const filePath = this.repositoryVaultPath(context, target.path);
+    if (!filePath.toLowerCase().endsWith(".md")) throw new Error("Comparison is available for Markdown files.");
+    const file = this.app.vault.getAbstractFileByPath(filePath);
+    const ctx = { ...context, rel: target.path, abs: absPathOf(this.app, { path: filePath }) };
+    const { base, current } = await getRepositoryFileComparison(ctx, target, revision);
+    if (this.disposed) return;
+    if (current.kind === "workcopy" && !current.absent) {
+      if (!(file instanceof import_obsidian9.TFile)) throw new Error("The file is no longer available in the vault.");
+      await this.openReview({ file, ref: base.sha, label: base.shortSha, commit: base });
+    } else {
+      await this.openHistorical(file instanceof import_obsidian9.TFile ? file : { path: filePath, name: filePath.split("/").pop() }, base, current, ctx);
     }
   }
   loadRepositoryHistory(context, folder, offset, limit, signal) {
@@ -6709,29 +6987,18 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
     };
   }
   async openHistory(file = this.contextFile(), record = true) {
-    const navigationRequest = record ? ++this.navigationRequest : this.navigationRequest;
+    const request = ++this.navigationRequest;
     if (record && file) this.navigation.push({ kind: "file", filePath: file.path });
-    const request = ++this.historyOpening;
-    if (!this.historyCreation && !this.historyView()) {
-      const leaf = this.app.workspace.getRightLeaf(false);
-      if (!leaf) return;
-      this.historyCreation = leaf.setViewState({ type: HISTORY_VIEW_TYPE, active: true });
-    }
-    if (this.historyCreation) {
-      const creation = this.historyCreation;
-      try {
-        await creation;
-      } finally {
-        if (this.historyCreation === creation) this.historyCreation = null;
-      }
-    }
-    if (this.disposed || request !== this.historyOpening || navigationRequest !== this.navigationRequest) return;
-    const view = this.historyView();
-    if (!view) return;
-    for (const leaf of this.app.workspace.getLeavesOfType(HISTORY_VIEW_TYPE)) if (leaf !== view.leaf) leaf.detach();
-    void view.setFile(file);
+    await this.showHistory(file, request);
+  }
+  async showHistory(file, request, historical) {
+    const leaf = await this.commandPanel(HISTORY_VIEW_TYPE, request);
+    const view = (leaf == null ? void 0 : leaf.view) instanceof GitHistoryView ? leaf.view : null;
+    if (!view || request !== this.navigationRequest || this.disposed) return;
+    if (historical) void view.setHistoricalFile(historical.path, historical.context, historical.revision);
+    else void view.setFile(file);
     await this.app.workspace.revealLeaf(view.leaf);
-    this.updateNavigation();
+    if (request === this.navigationRequest) this.updateNavigation();
   }
   async compareHistory(filePath, commits) {
     var _a, _b;
@@ -6958,7 +7225,7 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
     return leaf;
   }
   async openReview(opts = {}) {
-    var _a, _b, _c, _d;
+    var _a, _b, _c, _d, _e;
     const file = opts.file || this.contextFile();
     if (!file || file.extension !== "md") {
       new import_obsidian9.Notice("Open a Markdown note.");
@@ -6983,8 +7250,8 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
       const ctx = await resolveRepository(this.app, file, signal);
       this.rememberSnapshotWorkspace(ctx);
       await snapshotNote(ctx, signal);
-      const base = keep || (opts.ref ? { sha: await resolveRevision(ctx, opts.ref, signal), label: opts.label || opts.ref } : await this.resolveBase(ctx, signal, (_c = this.liveNoteText(file.path)) != null ? _c : void 0));
-      const [read, commit, breaks] = await Promise.all([readRevision(ctx, { ...opts.commit || { shortSha: base.sha.slice(0, 8), subject: "", relative: "", date: "", path: ctx.rel }, sha: base.sha }, signal), revisionInfo(ctx, base.sha, signal), this.readBreaks()]);
+      const base = keep || (((_c = opts.commit) == null ? void 0 : _c.absent) ? { sha: opts.commit.sha, label: opts.label || opts.commit.shortSha } : opts.ref ? { sha: await resolveRevision(ctx, opts.ref, signal), label: opts.label || opts.ref } : await this.resolveBase(ctx, signal, (_d = this.liveNoteText(file.path)) != null ? _d : void 0));
+      const [read, commit, breaks] = await Promise.all([readRevision(ctx, { ...opts.commit || { shortSha: base.sha.slice(0, 8), subject: "", relative: "", date: "", path: ctx.rel }, sha: base.sha }, signal), opts.commit || revisionInfo(ctx, base.sha, signal), this.readBreaks()]);
       if (opening !== this.opening) return;
       this.session = sessionFromRows(file, read.text, ctx, { ...base, commit, readAs: read.renamedFrom }, "", [], 0, breaks);
       this.session.status = "updating";
@@ -7005,7 +7272,7 @@ var LiveGitDiffPlugin = class extends import_obsidian9.Plugin {
         this.creating = false;
         this.checkParticipants();
         this.updateActions();
-        (_d = this.historyView()) == null ? void 0 : _d.updateComparisonState();
+        (_e = this.historyView()) == null ? void 0 : _e.updateComparisonState();
       }
     }
   }

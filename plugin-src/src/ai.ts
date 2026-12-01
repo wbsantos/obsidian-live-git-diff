@@ -5,8 +5,9 @@ export type AiProvider = 'copilot' | 'codex' | 'claude';
 export type AiPurpose = 'description' | 'explain';
 export interface AiTaskSettings { provider: AiProvider; executable: string; model: string; effort: string; prompt: string }
 export interface AiSettings { description: AiTaskSettings; explain: AiTaskSettings }
+const LEGACY_DESCRIPTION_PROMPT = 'Write a concise commit/change description for the selected changes. Start with one imperative subject line, at most 72 characters. Add a short body only when useful. Focus on the business intent and resulting behavior. Return only the description, without a code fence or preamble. Use the language of the source documents.';
 export const AI_PROMPTS = {
-  description: 'Write a concise commit/change description for the selected changes. Start with one imperative subject line, at most 72 characters. Add a short body only when useful. Focus on the business intent and resulting behavior. Return only the description, without a code fence or preamble. Use the language of the source documents.',
+  description: 'Write a concise commit/change description for the selected changes. Start with one imperative subject line. Add a short body only when useful. Focus on the business intent and resulting behavior. Return only the description, without a code fence or preamble. Use the language of the source documents.',
   explain: 'Explain the supplied document or changes to a Product Owner. Focus on purpose, behavior, business rules and acceptance criteria. For differences, explain what changed and its practical impact. Be very brief: at most 4 short paragraphs and 220 words. Use the language of the source documents. Return only the explanation, without a preamble. Do not invent context or claim that omitted content was reviewed.',
 };
 export const DEFAULT_AI: AiSettings = {
@@ -40,11 +41,12 @@ export function mergeAi(value: unknown): AiSettings {
   const stored = value && typeof value === 'object' ? value as Partial<AiSettings> : {};
   const task = (purpose: AiPurpose): AiTaskSettings => {
     const input = stored[purpose];
+    const prompt = input?.prompt === LEGACY_DESCRIPTION_PROMPT && purpose === 'description' ? AI_PROMPTS.description : input?.prompt;
     const result: AiTaskSettings = { provider: input && ['copilot', 'codex', 'claude'].includes(input.provider) ? input.provider : 'copilot',
       executable: typeof input?.executable === 'string' ? input.executable : '',
       model: typeof input?.model === 'string' ? input.model : '',
       effort: typeof input?.effort === 'string' ? input.effort : '',
-      prompt: typeof input?.prompt === 'string' && input.prompt.trim() ? input.prompt : AI_PROMPTS[purpose] };
+      prompt: typeof prompt === 'string' && prompt.trim() ? prompt : AI_PROMPTS[purpose] };
     if (!aiEfforts(result.provider, result.model).includes(result.effort)) result.effort = '';
     return result;
   };

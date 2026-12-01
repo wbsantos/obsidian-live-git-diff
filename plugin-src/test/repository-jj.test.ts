@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import type { App,TFile } from 'obsidian';
 import { resolveRepository, repositoryHead, repositoryLog, evolution, snapshotWorkspace, SNAPSHOT_DELAY } from '../src/repository.ts';
+import { createChange, getRepositoryStatus } from '../src/repositoryManager.ts';
 
 for(const colocate of [true,false]) test(`JJ snapshots retain change identity and filter unrelated saves (colocated=${colocate})`, async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'lgd-jj-'));
@@ -43,5 +44,11 @@ for(const colocate of [true,false]) test(`JJ snapshots retain change identity an
     const renamedLog=await repositoryLog(renamed,await repositoryHead(renamed),30);
     const renamedEvolution=await evolution(renamed,renamedLog[0],30);
     assert.ok(renamedEvolution.commits.some(c=>c.path==='note.md'&&!c.absent));
+    await createChange(renamed,['renamed.md'],'Review renamed note',(await getRepositoryStatus(renamed)).token);
+    const merged=(await repositoryLog(renamed,await repositoryHead(renamed),30))[0];
+    assert.ok(merged.headCommit);
+    const mergedEvolution=await evolution(renamed,merged,30);
+    assert.ok(mergedEvolution.commits.some(c=>c.path==='note.md'&&!c.absent));
+    assert.ok(mergedEvolution.commits.every(c=>c.sha!==merged.headCommit!.sha));
   } finally { assert.ok(path.basename(dir).startsWith('lgd-jj-'));fs.rmSync(dir,{recursive:true,force:true}); }
 });

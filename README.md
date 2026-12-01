@@ -42,9 +42,9 @@ When the file matches HEAD, **Workcopy · HEAD** combines the live version and t
 
 Right-click a version to compare it with Workcopy or another selected version, open its **Change details**, request an **Explain**, or clear selections. Preparing a pair does not replace an existing comparison until you apply it. Reopening the same file history retains its selection, filter and scroll position.
 
-In a Jujutsu workspace, expand a change to see its earlier snapshots. The current Workcopy change starts expanded. Its current snapshot is omitted when it matches the live Workcopy; unsaved editor changes keep the saved snapshot available for comparison. The timeline filters out snapshots that did not alter this note's content; a later return to earlier content still appears as another event. Collapsing a change clears any selected snapshots beneath it.
+In a Jujutsu workspace, expand a change to see its earlier snapshots. The current Workcopy change starts expanded. When Workcopy and HEAD are combined, their earlier snapshots appear together. The current snapshot is omitted when it matches the live Workcopy; unsaved editor changes keep the saved snapshot available for comparison. The timeline filters out snapshots that did not alter this note's content; a later return to earlier content still appears as another event. Collapsing a change clears any selected snapshots beneath it.
 
-Automatic Jujutsu snapshots run after **15 seconds** without relevant saves, when history or comparisons need a current repository state, and during normal Obsidian shutdown. Closing waits for the snapshot, even with no note or review open. Automatic save monitoring applies to notes with a history panel or comparison open; shutdown also covers Jujutsu workspaces used during this session.
+Automatic Jujutsu snapshots run after **15 seconds** without relevant saves, when history or comparisons need a current repository state, and during normal Obsidian shutdown. Save monitoring applies to vault files regardless of which panels or comparisons are open. Closing waits for the snapshot, even with no note or review open, and covers Jujutsu workspaces used during this session.
 
 Note-triggered snapshots first compare the saved file with the latest snapshot. An unchanged note does not trigger a workspace snapshot; changes to another file do not make that note dirty. Each monitored file has its own save debounce.
 
@@ -64,11 +64,11 @@ For a narrower timeline, right-click a folder in Obsidian's File Explorer and ch
 
 ![History scoped to a documentation folder](docs/screenshots/repository/folder-history.png)
 
-**Change details** shows the full description, parent changes and affected files in a collapsible folder tree. File statuses identify additions, modifications, deletions and renames. Click a file to open File History; use its context menu to open the file, view folder history, explain its changes or copy its path. Change rows also offer **Copy change ID**.
+**Change details** shows the full description, parent changes and affected files. Use **View** to switch between a collapsible **File Tree** and a flat **File List**, and filter files by path. Its view preference is remembered separately from Pending Changes. File statuses identify additions, modifications, deletions and renames. Click a file to open File History; use its context menu to open the file, view folder history, explain its changes or copy its path. Change rows also offer **Copy change ID**.
 
 ![Change details with affected files organized by folder](docs/screenshots/repository/change-details.png)
 
-The shared **Back** and **Forward** controls connect repository, folder, change and file visits. You can move from a folder's history to a change, inspect a file, follow another change and return along the same trail. Repository and file history use separate sidebar tabs; each remains available while reviewing the other.
+The shared **Back** and **Forward** controls connect repository, folder, change and file visits. You can move from a folder's history to a change, inspect a file, follow another change and return along the same trail. Repository and file history share one sidebar panel, which switches to the requested view.
 
 Deleted files can be opened from change details into historical File History. They have no Workcopy row, but their historical Markdown versions can still be compared.
 

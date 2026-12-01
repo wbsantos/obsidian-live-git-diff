@@ -655,15 +655,22 @@ button.lgd-change-map-marker:focus-visible {
 .lgd-properties .lgd-property-item > :last-child { margin-bottom:0; }
 .lgd-properties .lgd-property-empty { color:var(--text-faint); }
 .lgd-properties-error { color:var(--text-error); margin-bottom:8px; }
-.lgd-repository-folder > summary { display:flex; align-items:center; gap:6px; padding:5px 4px; border-radius:var(--radius-s); cursor:pointer; font-size:var(--font-ui-small); list-style:none; }
+.lgd-repository details.lgd-repository-folder { margin:0; padding:0; border:0; }
+.lgd-repository-folder > summary { display:flex; align-items:center; gap:6px; margin:0; padding:5px 4px; border-radius:var(--radius-s); cursor:pointer; font-size:var(--font-ui-small); list-style:none; }
 .lgd-repository-folder > summary::-webkit-details-marker { display:none; }
 .lgd-repository-folder > summary::before { content:"›"; flex:none; width:10px; color:var(--text-muted); text-align:center; transform:rotate(0deg); }
 .lgd-repository-folder[open] > summary::before { transform:rotate(90deg); }
-.lgd-repository-folder-icon { display:flex; color:var(--text-muted); }
-.lgd-repository-folder-icon svg { width:14px; height:14px; }
-.lgd-repository-folder-content { margin-inline-start:12px; padding-inline-start:8px; border-inline-start:1px solid var(--background-modifier-border); }
+.lgd-repository-folder-icon,.lgd-repository-file-icon { display:flex; flex:none; width:14px; color:var(--text-muted); }
+.lgd-repository-folder-icon svg,.lgd-repository-file-icon svg { width:14px; height:14px; }
+.lgd-repository-folder-content { margin-inline-start:8px; padding-inline-start:7px; border-inline-start:1px solid var(--background-modifier-border); }
 .lgd-repository-file { display:flex; flex-wrap:wrap; align-items:center; gap:6px; min-width:0; padding:2px 4px; border-radius:var(--radius-s); }
-.lgd-repository-file > input { flex:none; margin:0; }
+/* Long previous paths in large changes otherwise force layout for every renamed file. */
+@supports (contain-intrinsic-block-size: auto 48px) {
+  .lgd-repository-large .lgd-repository-file { content-visibility:auto; contain-intrinsic-block-size:auto 48px; }
+}
+.lgd-repository-file > input,.lgd-repository-folder > summary > input { flex:none; margin:0; }
+.lgd-repository-tree:not(.lgd-repository-list) .lgd-repository-file::before { content:""; flex:none; width:10px; }
+.lgd-repository-tree:not(.lgd-repository-list) button.lgd-repository-filename { padding-inline:0; }
 .lgd-repository-sync-status { flex:none; margin:0 0 8px; padding:8px; border:1px solid var(--background-modifier-border); border-radius:var(--radius-s); font-size:var(--font-ui-small); }
 .lgd-repository-sync-status[data-attention="true"] { border-color:var(--text-warning, var(--color-orange)); }
 .lgd-repository-sync-outcome { margin-top:4px; font-size:var(--font-ui-smaller); color:var(--text-muted); }
@@ -671,8 +678,7 @@ button.lgd-change-map-marker:focus-visible {
 .lgd-repository-refs { display:flex; flex-wrap:wrap; gap:4px; margin-top:4px; }
 .lgd-repository-ref { max-width:100%; padding:1px 4px; border-radius:var(--radius-s); background:var(--background-modifier-hover); color:var(--text-muted); font-size:var(--font-ui-smaller); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .lgd-repository-ref[data-conflict="true"] { color:var(--text-normal); border:1px solid var(--text-error); }
-.lgd-repository button.lgd-repository-filename { display:flex; align-items:baseline; gap:6px; flex:1; height:auto; min-width:0; padding:5px 3px; text-align:start; color:var(--text-normal); background:transparent; box-shadow:none; border:0; border-radius:var(--radius-s); overflow:hidden; white-space:nowrap; }
-.lgd-repository .lgd-repository-list button.lgd-repository-filename { justify-content:flex-start; }
+.lgd-repository button.lgd-repository-filename { display:flex; align-items:baseline; justify-content:flex-start; gap:6px; flex:1; height:auto; min-width:0; padding:5px 3px; text-align:start; color:var(--text-normal); background:transparent; box-shadow:none; border:0; border-radius:var(--radius-s); overflow:hidden; white-space:nowrap; }
 .lgd-repository-filename-text { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .lgd-repository-file-path { flex:0 1000 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text-faint); font-size:var(--font-ui-smaller); }
 .lgd-repository-status { flex:none; width:18px; text-align:center; color:var(--text-muted); font-family:var(--font-monospace); font-size:var(--font-ui-smaller); }

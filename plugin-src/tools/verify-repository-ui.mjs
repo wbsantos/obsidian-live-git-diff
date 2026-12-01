@@ -84,22 +84,31 @@ const host={settings:{logLimit:10},
   loadRepositoryHistory:async(ctx,path,offset,limit)=>({changes:Array.from({length:Math.min(limit,25-offset)},(_,i)=>change(offset+i+1)),hasMore:offset+limit<25,anchor:qa.anchor}),
   navigateRepository:async route=>{calls.push(route);await view.setRoute(route);},
   openRepositoryFile:async(ctx,path,revision)=>calls.push({kind:'file',path,revision}),
+  compareRepositoryFile:async(ctx,file,revision)=>calls.push({kind:'compare',file,revision}),
   openRepositoryNote:async(ctx,path)=>calls.push({kind:'note',path}),
   navigationBack:()=>calls.push({kind:'back'}),navigationForward:()=>calls.push({kind:'forward'}),navigationState:()=>({back:true,forward:false}),repositoryChanged:async()=>{},
+  preserveRepositoryActivity:()=>!!qa.preserveActivity,repositoryVisitUpdated:(state,refresh)=>view?.updateVisit(state,refresh),
   repositorySyncOutcome:()=>qa.outcome,
   generateDescription:async(ctx,paths,token,signal)=>qa.generate ? qa.generate(signal) : 'Generated description',
   explainRepository:async(ctx,options)=>calls.push({kind:'explain',...options}),
   syncRepository:async(ctx,action)=>{calls.push({kind:'sync',action,context:ctx});if(qa.syncWait)await qa.syncWait;if(qa.syncError)throw new Error(qa.syncError);}
 };
 const panel=document.getElementById('panel');
-view=new GitRepositoryView({contentEl:panel,app:{scope:{}}},host);
+const visits=new Map();
+view=new GitRepositoryView({contentEl:panel,app:{scope:{}}},host,visits);
 const get=selector=>panel.querySelector(selector), all=selector=>[...panel.querySelectorAll(selector)];
+const repositoryBesideNavigation=()=>{
+  const heading=get('.lgd-repository-heading'),forward=heading.querySelector('[aria-label="Forward"]'),repo=heading.querySelector('[aria-label="Repository history"]');
+  return repo && repo.previousElementSibling===forward && repo.nextElementSibling===heading.querySelector('.lgd-repository-title') &&
+    Math.abs(repo.getBoundingClientRect().top-forward.getBoundingClientRect().top)<1;
+};
 const commits=()=>all('.lgd-repository-change:not([data-sync="pending"])');
 const contextMenu=element=>{element.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true}));return Menu.last.items;};
 const input=(element,value)=>{element.value=value;element.dispatchEvent(new Event('input'));};
 async function run(){
   await view.onOpen();await view.setRoute({kind:'log',context});
   check('Repository history uses bounded pages',commits().length===10);
+  check('Root repository history has no redundant history button',!get('[aria-label="Repository history"]'));
   check('Pending changes are the first gray timeline item',get('.lgd-repository-change').dataset.sync==='pending' && get('.lgd-repository-change').textContent.includes('4 pending files'));
   const synced=get('[data-sync="synced"]'),unsynced=get('[data-sync="unsynced"]');
   check('Remote ancestors and unpublished commits have distinct colored dots',!!synced && !!unsynced && getComputedStyle(synced,'::before').backgroundColor!==getComputedStyle(unsynced,'::before').backgroundColor);
@@ -107,6 +116,7 @@ async function run(){
   check('Repository icon differs from file history',view.getIcon()==='git-branch');
   get('[data-sync="pending"]').click();await turn();
   check('Clicking the pending entry navigates to Pending changes',view.currentRoute.kind==='changes');
+  check('Pending changes places Repository history beside navigation',repositoryBesideNavigation());
   await view.setRoute({kind:'log',context});
   check('Back and forward reflect shared navigation',!get('[aria-label="Back"]').disabled && get('[aria-label="Forward"]').disabled);
   get('.lgd-repository-change').focus();get('.lgd-repository-change').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));
@@ -117,6 +127,7 @@ async function run(){
   input(get('input[type="search"]'),'payment');check('Filter searches loaded changes',commits().length===1);
   commits()[0].click();await turn();
   check('Click opens full change details',view.currentRoute.kind==='details' && get('.lgd-repository-details').textContent.includes('cancellation and retry'));
+  check('Change details places Repository history beside navigation',repositoryBesideNavigation());
   check('Details group affected folders',all('.lgd-repository-folder').length===2 && all('.lgd-repository-file').length===4);
   const deleted=all('.lgd-repository-file').find(row=>row.textContent.includes('Old story'));
   check('Deleted file offers history without open file',contextMenu(deleted).some(item=>item.title==='VCS History') && !contextMenu(deleted).some(item=>item.title==='Open file'));
@@ -124,6 +135,7 @@ async function run(){
   const folder=all('summary').find(el=>el.textContent.includes('Stories'));
   contextMenu(folder).find(item=>item.title==='VCS History').callback();await turn();
   check('Folder context menu opens scoped history',view.currentRoute.kind==='log' && view.currentRoute.path==='Stories');
+  check('Folder history places Repository history beside navigation',repositoryBesideNavigation());
   await view.setRoute({kind:'changes',context,paths:['Stories/']});
   check('Folder entry preselects only descendants',all('.lgd-repository-file input:checked').length===2);
   check('Create requires description',get('.mod-cta').disabled);
@@ -132,6 +144,11 @@ async function run(){
   check('Failed create retains draft and selection',get('textarea').value==='Review checkout flow' && all('.lgd-repository-file input:checked').length===2 && get('.lgd-error').textContent.includes('Repository changed'));
   await view.setRoute({kind:'log',context});await view.setRoute({kind:'changes',context});
   check('Navigation preserves pending draft',get('textarea').value==='Review checkout flow' && all('.lgd-repository-file input:checked').length===2);
+  input(get('input[type="search"]'),'Payments');
+  await view.onClose();view=new GitRepositoryView({contentEl:panel,app:{scope:{}}},host,visits);
+  await view.onOpen();await view.setRoute({kind:'changes',context});
+  check('Switching to file history and back preserves pending draft, filter and selection',get('textarea').value==='Review checkout flow' && get('input[type="search"]').value==='Payments' && view.state.selected.size===2);
+  input(get('input[type="search"]'),'');
   const changeLayout=value=>{const select=get('[aria-label="Pending files view"]');select.value=value;select.dispatchEvent(new Event('change'));};
   changeLayout('list');await turn();
   check('File List flattens folders while preserving every file and selection',!get('.lgd-repository-folder') && all('.lgd-repository-file').length===4 && all('.lgd-repository-file input:checked').length===2);
@@ -152,6 +169,9 @@ async function run(){
   get('.lgd-repository-selection input').click();check('Select all includes all pending files',all('.lgd-repository-file input:checked').length===4);
   let finish;qa.saveWait=new Promise(resolve=>finish=resolve);qa.fail=false;
   get('.mod-cta').click();await turn();check('Mutation disables controls',get('.mod-cta').disabled && get('textarea').disabled);
+  qa.preserveActivity=true;await view.onClose();view=new GitRepositoryView({contentEl:panel,app:{scope:{}}},host,visits);
+  await view.onOpen();await view.setRoute({kind:'changes',context});qa.preserveActivity=false;
+  check('An in-flight change stays locked after switching views',get('.mod-cta').disabled && get('textarea').disabled);
   get('.mod-cta').click();finish();await turn();check('Repeated submission creates one change',qa.saves.length===2);
   check('Successful create clears draft and selection',get('textarea').value==='' && all('.lgd-repository-file input:checked').length===0);
   qa.saveWait=null;get('[aria-label="Snapshot working copy"]').click();await turn();check('Snapshot preserves current change',qa.snapshots===1 && view.currentRoute.kind==='changes');
@@ -164,11 +184,27 @@ async function run(){
   get('.lgd-repository-selection input').click();
   const saves=qa.saves.length;get('[aria-label="Generate description"]').click();await turn();
   check('AI generation only fills editable description',get('textarea').value==='Generated description' && qa.saves.length===saves && !get('textarea').disabled);
+  let finishGeneration;qa.generate=signal=>new Promise((resolve,reject)=>{finishGeneration=resolve;signal.addEventListener('abort',()=>reject(new Error('Cancelled')));});
+  get('[aria-label="Generate description"]').click();await turn();
+  qa.preserveActivity=true;await view.onClose();view=new GitRepositoryView({contentEl:panel,app:{scope:{}}},host,visits);
+  await view.onOpen();await view.setRoute({kind:'changes',context});qa.preserveActivity=false;
+  check('AI generation remains cancellable after switching views',!!get('[aria-label="Cancel generation"]') && get('textarea').disabled);
+  finishGeneration('Generated while another view was open');await turn();
+  check('AI generation completes into the restored draft',get('textarea').value==='Generated while another view was open' && !get('textarea').disabled);
+  input(get('textarea'),'Generated description');
+  let failGeneration;qa.generate=signal=>new Promise((_resolve,reject)=>{failGeneration=reject;signal.addEventListener('abort',()=>reject(new Error('Cancelled')));});
+  get('[aria-label="Generate description"]').click();await turn();qa.preserveActivity=true;await view.onClose();
+  failGeneration(new Error('Generation failed while another view was open'));await turn();
+  view=new GitRepositoryView({contentEl:panel,app:{scope:{}}},host,visits);
+  await view.onOpen();await view.setRoute({kind:'changes',context});qa.preserveActivity=false;
+  check('Background AI errors remain visible when returning',get('.lgd-error').textContent.includes('Generation failed while another view was open') && get('textarea').value==='Generated description');
   contextMenu(get('.lgd-repository-selection')).find(item=>item.title==='Explain selected changes').callback();await turn();
   check('Explain receives selected paths and status token',calls.at(-1).kind==='explain' && calls.at(-1).paths.length===4 && calls.at(-1).token==='status');
   qa.generate=signal=>new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(new Error('Cancelled'))));
   get('[aria-label="Generate description"]').click();await turn();
   check('AI generation can be cancelled without creating a change',!get('[aria-label="Cancel generation"]').disabled && get('.mod-cta').disabled);
+  qa.preserveActivity=true;await view.onClose();view=new GitRepositoryView({contentEl:panel,app:{scope:{}}},host,visits);
+  await view.onOpen();await view.setRoute({kind:'changes',context});qa.preserveActivity=false;
   get('[aria-label="Cancel generation"]').click();await turn();
   check('Cancellation preserves previous description',get('textarea').value==='Generated description' && qa.saves.length===saves);
   check('Push and pull are available in the repository header',!!get('[aria-label="Push"]') && !!get('[aria-label="Pull"]'));
@@ -288,6 +324,60 @@ async function run(){
   qa.health={...qa.health,kind:'blocked',summary:'Unfinished rebase · sync needs attention',hints:['Finish or abort the current operation in your VCS, then refresh.']};
   await view.setRoute({kind:'log',context});
   check('Unfinished Git operations have a persistent explanation without losing history',get('.lgd-repository-sync-status').textContent.includes('Unfinished rebase') && commits().length>=10);
+  const nested=[{path:'Notes/Archive/Deep/Review.md',status:'M'},{path:'Notes/Other.md',status:'M'},{path:'Root.md',status:'M'}];
+  qa.files=nested;qa.detail=async sha=>({change:{...change(1),sha},files:nested});
+  for(const kind of ['details','changes']){
+    await view.setRoute({kind,context,sha:'selected-revision'});
+    check(kind+' tree filenames align with the start of their buttons',all('.lgd-repository-filename').every(button=>{
+      const name=button.querySelector('.lgd-repository-filename-text');
+      return Math.abs(name.getBoundingClientRect().left-button.getBoundingClientRect().left-parseFloat(getComputedStyle(button).paddingLeft))<1;
+    }));
+    check(kind+' tree folders add only one compact indent per level',all('.lgd-repository-folder').every(folder=>{
+      const content=folder.querySelector(':scope > .lgd-repository-folder-content');
+      const indent=content.firstElementChild.getBoundingClientRect().left-folder.getBoundingClientRect().left;
+      return Math.abs(indent-16)<1 && parseFloat(getComputedStyle(folder).paddingLeft)===0;
+    }));
+    check(kind+' sibling folders and files align at the same depth',all('.lgd-repository-tree,.lgd-repository-folder-content').every(parent=>{
+      const folder=parent.querySelector(':scope > details > summary > span:last-child');
+      const file=parent.querySelector(':scope > .lgd-repository-file .lgd-repository-filename-text');
+      return !folder || !file || Math.abs(folder.getBoundingClientRect().left-file.getBoundingClientRect().left)<1;
+    }));
+    const row=all('.lgd-repository-file').find(row=>row.title===nested[0].path);
+    const compare=contextMenu(row).find(item=>item.title==='Compare with previous version');
+    check(kind+' file context menu offers direct comparison',!!compare && !compare.disabled);
+    await compare.callback();
+    check(kind+' comparison uses the clicked file and selected revision',calls.at(-1).kind==='compare' && calls.at(-1).file.path===nested[0].path && calls.at(-1).revision===(kind==='details'?'selected-revision':undefined));
+  }
+  const manyRenames=Array.from({length:3642},(_,i)=>{
+    const id=String(i).padStart(4,'0');
+    return {path:'Projects/Workspace/Stories/Refinement/Sprints/Current/Team/Feature/Notes/Nested/Archive/Group '+String(Math.floor(i/200)).padStart(2,'0')+'/Review '+id+'.md',
+      oldPath:'Original/Workspace/Stories/Refinement/Sprints/Previous/Team/Feature/Long previous folder/Long previous project name/Source '+id+'.md',status:'R'};
+  });
+  qa.detail=async sha=>({change:{...change(1),sha},files:manyRenames});
+  host.settings.changeDetailsView='tree';
+  await view.setRoute({kind:'details',context,sha:'large-change'});
+  const rows=all('.lgd-repository-file'),last=rows.at(-1),oldPath=last.querySelector('.lgd-repository-old-path');
+  await pause(150);
+  check('Large change keeps every renamed file available',rows.length===manyRenames.length);
+  check('Large change defers rendering offscreen rows',getComputedStyle(last).contentVisibility==='auto' && !oldPath.checkVisibility({contentVisibilityAuto:true}));
+  last.scrollIntoView({block:'center'});await pause(150);
+  check('Scrolling reveals the complete previous path',oldPath.checkVisibility({contentVisibilityAuto:true}) && oldPath.textContent===manyRenames.at(-1).oldPath &&
+    oldPath.getBoundingClientRect().height>0 && oldPath.getBoundingClientRect().bottom<=last.getBoundingClientRect().bottom+1);
+  await contextMenu(last).find(item=>item.title==='Compare with previous version').callback();
+  check('A scrolled file still compares the chosen revision',calls.at(-1).file.path===manyRenames.at(-1).path && calls.at(-1).revision==='large-change');
+  const firstButton=rows[0].querySelector('.lgd-repository-filename');
+  firstButton.focus();firstButton.dispatchEvent(new KeyboardEvent('keydown',{key:'End',bubbles:true}));await pause(150);
+  check('Keyboard navigation reaches and reveals the last file',document.activeElement===last.querySelector('.lgd-repository-filename') && oldPath.checkVisibility({contentVisibilityAuto:true}));
+  const detailsLayout=get('[aria-label="Affected files view"]');detailsLayout.value='list';detailsLayout.dispatchEvent(new Event('change'));
+  const listRows=all('.lgd-repository-file'),listLast=listRows.at(-1);
+  check('Large file list retains every file and defers offscreen rendering',listRows.length===manyRenames.length && getComputedStyle(listRows[0]).contentVisibility==='auto');
+  listLast.scrollIntoView({block:'center'});await pause(150);
+  await contextMenu(listLast).find(item=>item.title==='Compare with previous version').callback();
+  check('Large file list keeps comparison actions available after scrolling',calls.at(-1).file.path===manyRenames.at(-1).path && calls.at(-1).revision==='large-change');
+  input(get('input[type="search"]'),'Source 3641.md');
+  check('Filtering still searches previous paths',all('.lgd-repository-file').length===1 && get('.lgd-repository-old-path').textContent===manyRenames.at(-1).oldPath);
+  detailsLayout.value='tree';detailsLayout.dispatchEvent(new Event('change'));
+  check('Switching layout preserves the filtered file and previous path',all('.lgd-repository-file').length===1 && !get('.lgd-repository-list') && get('.lgd-repository-old-path').textContent===manyRenames.at(-1).oldPath);
   const report=document.getElementById('report');report.textContent=JSON.stringify({results,passed:results.length});report.dataset.complete='true';
 }
 run().catch(error=>{const report=document.getElementById('report');report.textContent=JSON.stringify({results,error:error.stack});report.dataset.complete='failed';});
@@ -311,7 +401,7 @@ const bundle = await build({stdin:{contents:entry,resolveDir:root},bundle:true,w
 const baseCss=`*{box-sizing:border-box}body{font:14px system-ui;margin:24px;background:var(--background-primary);color:var(--text-normal)}
 :root{--background-primary:#fff;--background-secondary:#f7f7f7;--text-normal:#262626;--text-muted:#686868;--text-faint:#aaa;--background-modifier-border:#ddd;--background-modifier-hover:#eee;--background-modifier-active-hover:#e9e6f4;--interactive-accent:#7655bb;--interactive-accent-hover:#6748a8;--text-on-accent:white;--text-success:#248342;--text-warning:#af7818;--text-error:#c33;--font-ui-smaller:12px;--font-ui-small:13px;--font-monospace:monospace;--radius-s:4px}
 body.dark{--background-primary:#202020;--background-secondary:#252525;--text-normal:#ddd;--text-muted:#aaa;--text-faint:#666;--background-modifier-border:#444;--background-modifier-hover:#333;--background-modifier-active-hover:#393144;--text-success:#6dc884;--text-warning:#e0b25b}
-#shell{width:340px;border:1px solid var(--background-modifier-border);background:var(--background-secondary)}#panel{height:820px}.clickable-icon{display:flex;align-items:center;justify-content:center;border:0;background:transparent;cursor:pointer;font-size:19px;width:24px;padding:2px}input,textarea{padding:6px;border:1px solid var(--background-modifier-border);border-radius:4px;background:var(--background-primary);color:var(--text-normal)}#report{white-space:pre-wrap;font-size:11px;max-width:640px}button{font:inherit;justify-content:center}button:disabled{opacity:.5}.mod-cta{background:var(--interactive-accent);color:var(--text-on-accent);padding:8px;border:0;border-radius:4px}
+#shell{width:340px;border:1px solid var(--background-modifier-border);background:var(--background-secondary)}#panel{height:820px}.clickable-icon{display:flex;align-items:center;justify-content:center;border:0;background:transparent;cursor:pointer;font-size:19px;width:24px;padding:2px}input,textarea{padding:6px;border:1px solid var(--background-modifier-border);border-radius:4px;background:var(--background-primary);color:var(--text-normal)}#report{white-space:pre-wrap;font-size:11px;max-width:640px}button{font:inherit;justify-content:center}button:disabled{opacity:.5}.mod-cta{background:var(--interactive-accent);color:var(--text-on-accent);padding:8px;border:0;border-radius:4px}details{margin:8px 0 8px 20px;padding-left:20px}summary{margin:4px 0}
 `;
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const profile=fs.mkdtempSync(path.join(output,'profile-'));

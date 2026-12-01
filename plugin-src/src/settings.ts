@@ -69,6 +69,7 @@ export interface LiveGitDiffSettings {
   /** How many commits the picker lists. */
   logLimit: number;
   pendingChangesView: 'tree' | 'list';
+  changeDetailsView: 'tree' | 'list';
   /** Verbose console logging. Warnings and errors are always on regardless. */
   debug: boolean;
   ai: AiSettings;
@@ -81,6 +82,7 @@ export const DEFAULT_SETTINGS: LiveGitDiffSettings = {
   baseRef: 'main',
   logLimit: 50,
   pendingChangesView: 'tree',
+  changeDetailsView: 'tree',
   debug: false,
   ai: mergeAi(DEFAULT_AI),
   comparisonDefaultsVersion: 1,
@@ -197,6 +199,7 @@ export function mergeSettings(loaded: unknown): LiveGitDiffSettings {
     baseRefMode: !l.comparisonDefaultsVersion && l.baseRefMode === 'head' ? 'file-prev' : l.baseRefMode || DEFAULT_SETTINGS.baseRefMode,
     comparisonDefaultsVersion: 1,
     pendingChangesView: l.pendingChangesView === 'list' ? 'list' : 'tree',
+    changeDetailsView: l.changeDetailsView === 'list' ? 'list' : 'tree',
     // Nested object: a spread alone would replace the whole colors block with a
     // partial one from an older data.json and leave the new keys undefined.
     colors: { ...DEFAULT_SETTINGS.colors, ...(l.colors || {}) },

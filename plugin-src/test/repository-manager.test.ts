@@ -6,9 +6,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import type { App } from 'obsidian';
 import type { GitContext } from '../src/git.ts';
-import { createChange, getChangeDetails, getRepositoryStatus, listRepositoryHistory, repositoryAnchor, resolveRepositoryDirectory } from '../src/repositoryManager.ts';
+import { createChange, getChangeDetails, getRepositoryFileComparison, getRepositoryStatus, listRepositoryHistory, repositoryAnchor, resolveRepositoryDirectory } from '../src/repositoryManager.ts';
 import { repositoryAiContext } from '../src/aiContext.ts';
-import { previousReviewBase, snapshotWorkspace } from '../src/repository.ts';
+import { previousReviewBase, readRevision, snapshotWorkspace } from '../src/repository.ts';
 
 function fixture(backend: 'git' | 'jj' = 'git', colocate = true) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lgd-manager-'));
@@ -26,6 +26,51 @@ function fixture(backend: 'git' | 'jj' = 'git', colocate = true) {
   const clean = () => { assert.equal(path.dirname(dir), os.tmpdir()); assert.ok(path.basename(dir).startsWith('lgd-manager-')); fs.rmSync(dir, { recursive: true, force: true }); };
   return { dir, git, jj, ctx, write, clean };
 }
+
+for (const backend of ['git', 'jj'] as const) test(`file comparisons preserve previous content for additions, edits, renames and deletions (${backend})`, async () => {
+  const f = fixture(backend);
+  const ctx = { ...f.ctx, rel: 'note.md', abs: path.join(f.dir, 'note.md') };
+  const commit = async (description: string) => {
+    const status = await getRepositoryStatus(f.ctx);
+    await createChange(f.ctx, status.files.map(file => file.path), description, status.token);
+    return backend === 'git' ? f.git('rev-parse', 'HEAD') : f.jj('log', '-G', '-r', '@-', '-T', 'commit_id');
+  };
+  const compare = async (file: { path: string; status: string; oldPath?: string }, revision?: string) => {
+    const pair = await getRepositoryFileComparison(ctx, file, revision);
+    return { ...pair, before: (await readRevision(ctx, pair.base)).text,
+      after: pair.current.kind === 'workcopy' && !pair.current.absent ? null : (await readRevision(ctx, pair.current)).text };
+  };
+  try {
+    f.write('note.md', 'one\n');
+    const added = await compare({ path: 'note.md', status: 'A' });
+    assert.equal(added.before, ''); assert.equal(added.current.kind, 'workcopy');
+    const first = await commit('First');
+    const initial = await compare({ path: 'note.md', status: 'A' }, first);
+    assert.equal(initial.before, ''); assert.equal(initial.after, 'one\n');
+    f.write('note.md', 'two\n');
+    const pending = await compare({ path: 'note.md', status: 'M' });
+    assert.equal(pending.before, 'one\n'); assert.equal(pending.current.kind, 'workcopy');
+    const second = await commit('Second');
+    f.write('note.md', 'later local edits\n');
+    const historical = await compare({ path: 'note.md', status: 'M' }, second);
+    assert.equal(historical.before, 'one\n'); assert.equal(historical.after, 'two\n');
+    f.write('note.md', 'two\n');
+    fs.renameSync(path.join(f.dir, 'note.md'), path.join(f.dir, 'renamed.md'));
+    const renamed = { path: 'renamed.md', oldPath: 'note.md', status: 'R' };
+    assert.equal((await compare(renamed)).before, 'two\n');
+    const third = await commit('Rename');
+    const rename = await compare(renamed, third);
+    assert.equal(rename.before, 'two\n'); assert.equal(rename.after, 'two\n');
+    fs.unlinkSync(path.join(f.dir, 'renamed.md'));
+    const deleted = { path: 'renamed.md', status: 'D' };
+    const removal = await compare(deleted);
+    assert.equal(removal.before, 'two\n'); assert.equal(removal.after, '');
+    const fourth = await commit('Delete');
+    const archived = await compare(deleted, fourth);
+    assert.equal(archived.before, 'two\n'); assert.equal(archived.after, '');
+    await assert.rejects(getRepositoryFileComparison(ctx, { path: '../outside.md', status: 'M' }), /inside this repository/);
+  } finally { f.clean(); }
+});
 
 for (const backend of ['git', 'jj'] as const) test(`AI evidence includes only selected changes and rejects stale content (${backend})`, async () => {
   const f = fixture(backend);

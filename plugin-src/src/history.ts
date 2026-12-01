@@ -117,16 +117,37 @@ export class HistoryController {
       const newWorkcopy = entry.commits.find(c=>c.kind==='workcopy');
       let selected = this.state.selected.map(c=>newWorkcopy && (c.kind==='workcopy' || c.sha===newWorkcopy.headCommit?.sha) ? newWorkcopy : c);
       selected = selected.filter((c, index) => selected.findIndex(other => other.sha === c.sha) === index);
-      const opened = Object.keys(this.state.expanded || {});
+      const expanded = { ...this.state.expanded }, opened = Object.keys(expanded);
+      if (newWorkcopy?.headCommit) {
+        const merged = opened.find(sha => {
+          const previous = this.state.entry?.commits.find(c=>c.sha===sha);
+          return sha===newWorkcopy.headCommit!.sha || !!(previous?.changeId && previous.changeId===newWorkcopy.headCommit!.changeId);
+        });
+        if (merged) {
+          if (!expanded[WORKCOPY]) expanded[WORKCOPY] = expanded[merged];
+          delete expanded[merged];
+          opened.splice(opened.indexOf(merged), 1);
+          if (!opened.includes(WORKCOPY)) opened.push(WORKCOPY);
+        }
+      }
+      if (oldWorkcopy?.headCommit && opened.includes(WORKCOPY)) {
+        const split = entry.commits.find(c=>c.kind!=='workcopy' && (c.sha===oldWorkcopy.headCommit!.sha ||
+          !!(c.changeId && c.changeId===oldWorkcopy.headCommit!.changeId)));
+        if (split && !opened.includes(split.sha)) {
+          if (expanded[WORKCOPY]) expanded[split.sha] = { commits: [], loading: false, limit: expanded[WORKCOPY].limit, hasMore: false };
+          opened.push(split.sha);
+        }
+      }
+      for (const sha of Object.keys(expanded)) if (!entry.commits.some(c=>c.sha===sha)) delete expanded[sha];
       selected=selected.map(c=>{
         if(c.kind==='workcopy' || !c.changeId || entry.commits.some(item=>item.sha===c.sha))return c;
-        const parent=entry.commits.find(item=>item.changeId===c.changeId);
+        const parent=entry.commits.find(item=>item.changeId===c.changeId || item.headCommit?.changeId===c.changeId);
         if(!parent)return c;
         if(!opened.includes(parent.sha))opened.push(parent.sha);
         return {...c,groupId:parent.sha,snapshot:true};
       });
       if (newWorkcopy?.changeId && newWorkcopy.changeId !== oldWorkcopy?.changeId && !opened.includes(WORKCOPY)) opened.push(WORKCOPY);
-      this.state = { ...this.state, entry, selected, loading: false, error: null }; this.emit();
+      this.state = { ...this.state, entry, selected, expanded, loading: false, error: null }; this.emit();
       for (const sha of opened) if (entry.context.backend==='jj') await this.expand(sha, true);
 
     } catch (error) {

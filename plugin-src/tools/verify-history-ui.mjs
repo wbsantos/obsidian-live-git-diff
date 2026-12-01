@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const output = path.resolve(root, '../.npm-cache/history-ui');
+const output = path.resolve(process.env.LGD_UI_QA_OUTPUT || path.join(root, '../.npm-cache/history-ui'));
 const executable = process.argv[2];
 if (!executable || !fs.existsSync(executable)) throw new Error('Provide a local Chromium/Edge executable.');
 fs.mkdirSync(output, { recursive: true });
@@ -127,7 +127,17 @@ async function run() {
   check('Clean Workcopy and HEAD appear as one live version with commit details',row('workcopy').textContent.includes('Workcopy · HEAD') && row('workcopy').textContent.includes(commits[0].subject) && !row('12'));
   view.controller.setSelection(['workcopy','11']);icon('11').click();await turn();
   check('Combined Workcopy and HEAD retains live comparisons',calls.at(-1).shas.join(',')==='11,workcopy');
+  filter('Revision');const list=contentEl.querySelector('.lgd-history-list');list.scrollTop=120;
+  const savedScroll=list.scrollTop;let visit;
+  host.historyViewClosed=(_view,state)=>{visit=state;};
   await view.onClose();
+  const restored=new GitHistoryView({contentEl,app:{scope:{},vault:{getAbstractFileByPath:p=>files.get(p)}}},host,visit);
+  await restored.onOpen();
+  check('Switching views restores the file history filter and selection',contentEl.querySelector('input').value==='Revision' && restored.controller.state.selected.map(c=>c.sha).join(',')==='11,workcopy');
+  check('Switching views restores the file history scroll position',contentEl.querySelector('.lgd-history-list').scrollTop===savedScroll);
+  await restored.setFile(files.get('other.md'));await paint();
+  check('Restored history refreshes without losing its selected versions',restored.controller.state.selected.map(c=>c.sha).join(',')==='11,workcopy');
+  await restored.onClose();
   const report=document.getElementById('report');report.textContent=JSON.stringify({results,passed:results.length});report.dataset.complete='true';
 }
 run().catch(error=>{const report=document.getElementById('report');report.textContent=JSON.stringify({results,error:error.stack});report.dataset.complete='failed';});

@@ -38,6 +38,7 @@ interface HistoryView extends View {
   updateComparisonState(): void;
   updateNavigation(): void;
 }
+interface RepositoryView extends View { leaf: Leaf; updateNavigation(): void }
 interface TestPlugin {
   session: { filePath: string } | null;
   participants: Map<Leaf, { type: string; side?: 'a' | 'b' }>;
@@ -56,7 +57,8 @@ const source = buildSync({
   stdin: {
     contents: `export { default as Plugin } from './main.ts';
       export { GitBaseView, VIEW_TYPE } from './baseView.ts';
-      export { GitHistoryView, HISTORY_VIEW_TYPE } from './historyView.ts';`,
+      export { GitHistoryView, HISTORY_VIEW_TYPE } from './historyView.ts';
+      export { GitRepositoryView } from './repositoryView.ts';`,
     resolveDir: fileURLToPath(new URL('../src/', import.meta.url)),
   },
   bundle: true, write: false, platform: 'node', format: 'cjs',
@@ -70,10 +72,11 @@ const obsidian = {
 new Function('require', 'module', 'exports', source)(
   (id: string) => id === 'obsidian' ? obsidian : require(id), module, module.exports,
 );
-const { Plugin, GitBaseView, GitHistoryView, VIEW_TYPE } = module.exports as {
+const { Plugin, GitBaseView, GitHistoryView, GitRepositoryView, VIEW_TYPE } = module.exports as {
   Plugin: new (app: unknown) => TestPlugin;
   GitBaseView: { prototype: SnapshotView };
   GitHistoryView: { prototype: HistoryView };
+  GitRepositoryView: { prototype: RepositoryView };
   VIEW_TYPE: string; HISTORY_VIEW_TYPE: string;
 };
 
@@ -81,6 +84,7 @@ function setup() {
   const leaves = new Set<Leaf>(), files = new Map<string, TFile>();
   const sidebars = new Set<Leaf>();
   let activeLeaf: Leaf | null = null, contentLeaf: Leaf | null = null;
+  const layoutReadyCallbacks: Array<() => void> = [];
   const workspaceEvents = new EventEmitter(), vaultEvents = new EventEmitter();
   const workspace = {
     get activeLeaf(): Leaf | null { return activeLeaf; },
@@ -89,9 +93,10 @@ function setup() {
       if (value && !sidebars.has(value)) contentLeaf = value;
     },
     getMostRecentLeaf: () => contentLeaf,
-    on: workspaceEvents.on.bind(workspaceEvents), onLayoutReady() { },
+    on: workspaceEvents.on.bind(workspaceEvents), onLayoutReady(callback: () => void) { layoutReadyCallbacks.push(callback); },
     iterateAllLeaves: (visit: (leaf: Leaf) => void) => leaves.forEach(visit),
     getLeavesOfType: (type: string) => [...leaves].filter(leaf => leaf.view.getViewType() === type),
+    detachLeavesOfType: (type: string) => { for (const leaf of leaves) if (leaf.view.getViewType() === type) leaf.detach(); },
     // These retained values must never be used for the active-note cue.
     getActiveFile: () => files.get('retained.md'),
     getActiveViewOfType: () => ({ file: files.get('retained.md') }),
@@ -134,7 +139,7 @@ function setup() {
   }
   note('retained.md');
   return { plugin, workspace, workspaceEvents, vaultEvents, leaves, files, leaf, note,
-    history, historyLeaf, updates, snapshot };
+    history, historyLeaf, updates, snapshot, layoutReady: () => layoutReadyCallbacks.at(-1)?.() };
 }
 
 test('active cue uses the actual Markdown leaf and follows its file while history has focus', () => {
@@ -302,6 +307,26 @@ test('opening history reconciles duplicate panels and updates the panel it revea
   assert.equal(s.leaves.has(duplicateLeaf), false);
   assert.equal(s.workspace.activeLeaf, s.historyLeaf);
   assert.equal(s.history.controller.state.file, note.file);
+});
+
+test('restored and later duplicated command panels are reconciled without closing other views', async () => {
+  const s = setup(), note = s.note('note.md');
+  const repository = Object.create(GitRepositoryView.prototype) as RepositoryView;
+  const repositoryLeaf = s.leaf(repository, 'right'); repository.leaf = repositoryLeaf;
+  repository.updateNavigation = () => {};
+  s.workspace.activeLeaf = repositoryLeaf;
+  await s.plugin.onload(); s.plugin.sync = { attach() {}, detach() {} };
+  s.layoutReady(); await Promise.resolve();
+  assert.equal(s.leaves.has(repositoryLeaf), true);
+  assert.equal(s.leaves.has(s.historyLeaf), false);
+  assert.equal(s.leaves.has(note.leaf), true);
+  const duplicate = Object.create(GitHistoryView.prototype) as HistoryView;
+  const duplicateLeaf = s.leaf(duplicate, 'right'); duplicate.leaf = duplicateLeaf;
+  duplicate.controller = { state: { file: null }, fileUnavailable() {} };
+  s.workspaceEvents.emit('layout-change'); await Promise.resolve();
+  assert.equal(s.leaves.has(repositoryLeaf), true);
+  assert.equal(s.leaves.has(duplicateLeaf), false);
+  assert.equal(s.leaves.has(note.leaf), true);
 });
 
 test('registered workspace and vault events refresh active context, including folder rename/delete', async () => {
